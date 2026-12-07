@@ -69,6 +69,13 @@ pub enum DevError {
     #[error("User cancelled operation")]
     Cancelled,
 
+    /// Whatever reads this process's stdout went away, as `head` does in
+    /// `dev exec -- yes | head -1`. Raised only where a command's output is
+    /// written to the host's stdout (`runtime::piped::write_host_stdout`), so
+    /// a failed write into a container or to stderr never reads as this.
+    #[error("the reader of this process's output went away: {0}")]
+    HostOutputClosed(std::io::Error),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -107,6 +114,7 @@ impl DevError {
             Self::SecretResolution { .. } => "SecretResolution".into(),
             Self::SecretProviderFailed { .. } => "SecretProviderFailed".into(),
             Self::Cancelled => "Cancelled".into(),
+            Self::HostOutputClosed(_) => "HostOutputClosed".into(),
             Self::SerdeJson(_) => "SerdeJson".into(),
             Self::Reqwest(_) => "Reqwest".into(),
         }

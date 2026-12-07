@@ -51,7 +51,7 @@ byte for byte, and a path that does not exist on the machine running `dev` is le
 ssh, cmux uploads the file to the server first and pastes the server path, which `dev shell`
 running there then carries into the container. Shift+Enter is rewritten the same way, into a
 plain carriage return, since containers don't always understand the escape sequence terminals
-send for it. cmux also gets a sidebar integration of its own, described in
+send for it. (`dev exec -it` does neither rewrite.) cmux also gets a sidebar integration of its own, described in
 [cmux status pills](#cmux-status-pills) below.
 
 To run a one-off command instead of an interactive shell:
@@ -59,9 +59,15 @@ To run a one-off command instead of an interactive shell:
 ```sh
 dev exec -- cargo test
 dev exec -u root -- apt-get update
+echo '{}' | dev exec -i -- jq .
+dev exec -it -- bash
 ```
 
-This is the shape an AI coding agent uses: `dev up` once, then `dev shell` (or `dev exec -- <agent command>`) to do its work inside the container. No editor is running.
+Without `-i` the command reads EOF at once; with it, `dev`'s stdin is forwarded. Output streams as it is produced, with stdout and stderr kept separate (never merged) and the bytes untouched. Everything after the first command word belongs to the command, so `dev exec python -i` runs `python -i`. The exit status is the command's own. It is 125 when `dev` itself fails (no running container, a runtime error, a secret that cannot resolve) and 128+N when `dev` is killed by signal N. An image with no `/bin/sh` still runs the command, without a session record.
+
+`-t` allocates a TTY and needs `-i`, so use `dev exec -it -- <cmd>`. It exits 125 when stdin is not a terminal. Keystrokes are forwarded untouched: no Shift+Enter rewrite and no paste bridge, unlike `dev shell`.
+
+This is the shape an AI coding agent uses: `dev up` once, then `dev shell` (or `dev exec -- <agent command>`) to do its work inside the container. Agents that speak over stdin/stdout use `dev exec -i`. No editor is running.
 
 If you have no `.devcontainer/` yet, scaffold one:
 
@@ -831,7 +837,7 @@ dev up    [--rebuild] [--no-cache] [--buildkit] [--no-base] [--ports …] [--fro
           [--secrets <path>] [--secrets-file <path>]
 dev down  [--remove]
 dev shell [--shell /bin/bash]
-dev exec  [-u <user>] -- <cmd>…
+dev exec  [-u <user>] [-i] [-t] -- <cmd>…
 dev ssh   [-- <cmd>…]   # ssh <alias> for this workspace (needs sshServer.enabled)
 
 dev status [--json]     # containers, sessions, and the runtime section

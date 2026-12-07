@@ -1,10 +1,9 @@
 use anyhow::{Context, bail};
 
-use std::time::Duration;
-
 use crate::commands::exec::{ExitSignals, SignalSource, session_secrets};
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
+use crate::error::DevError;
 use crate::runtime::{
     ContainerInfo, ContainerRuntime, PipedStdio, detect_runtime, find_running_container,
 };
@@ -42,18 +41,13 @@ pub async fn run(workspace_hash: &str, runtime_override: Option<&str>) -> anyhow
     let record = load_record(&dev_home, workspace_hash)?;
     let runtime = detect_runtime(runtime_choice(&record, runtime_override)).await?;
     let registry = ProviderRegistry::with_builtins(&record.workspace);
-    let client = PipedStdio {
-        stdin: Box::new(tokio::io::stdin()),
-        stdout: Box::new(tokio::io::stdout()),
-        stderr: Box::new(tokio::io::stderr()),
-    };
     let outcome = run_with_runtime(
         &record,
         workspace_hash,
         runtime.as_ref(),
         &registry,
         &dev_home,
-        client,
+        PipedStdio::process(),
     )
     .await?;
     if let ProxyOutcome::NotRunning(message) = &outcome {
@@ -244,10 +238,6 @@ wait "$!""#
     )
 }
 
-/// Bounds hanging up the session on a signal, against a daemon that stopped
-/// answering. The container removes the directory either way.
-pub(crate) const RELEASE_BUDGET: Duration = Duration::from_secs(5);
-
 /// One connection's session in its running container.
 struct Connection<'a> {
     record: &'a WorkspaceRecord,
@@ -281,22 +271,29 @@ impl Connection<'_> {
                 session.authorized_keys.clone(),
             ),
         ];
-        Ok(self
+        let ran = self
             .runtime
-            .exec_piped(self.container_id, &cmd, self.user(), &env, client)
-            .await?)
+            .exec_piped(self.container_id, &cmd, self.user(), None, &env, client)
+            .await;
+        if let Err(DevError::HostOutputClosed(_)) = &ran {
+            // The ssh client went away. The runtime leaves sshd running, so
+            // hang it up here, which lets the session's trap clear its dir.
+            self.release().await;
+        }
+        Ok(ran?)
     }
 
-    /// Hangs up sshd sooner than the closed stdin would. Failure is not worth
-    /// reporting: the process is on its way out.
+    /// Hangs up sshd sooner than the closed stdin would. A failure is only
+    /// warned about: the process is on its way out, and the container removes
+    /// the session directory either way.
     async fn release(&self) {
-        let release = session::release_own_sessions(
+        session::release_own_sessions_bounded(
             self.runtime,
             self.container_id,
             self.user(),
             self.session.host.pid,
-        );
-        let _ = tokio::time::timeout(RELEASE_BUDGET, release).await;
+        )
+        .await;
     }
 }
 
@@ -327,17 +324,18 @@ mod tests {
     use crate::devcontainer::secrets::up_store::FakeUpStore;
     use crate::devcontainer::secrets::validate::write_base_secrets;
     use crate::devcontainer::secrets::{expose, secrets_json};
-    use crate::error::DevError;
     use crate::runtime::fake_daemon::{capture, read_captured};
     use crate::runtime::{
         AttachedExec, BoxFut, ContainerConfig, ContainerState, ExecResult, ImageMetadata,
     };
+    use crate::session::RELEASE_BUDGET;
     use crate::ssh_server::write_workspace_record;
     use crate::util::workspace_labels;
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, DuplexStream};
 
@@ -369,10 +367,14 @@ mod tests {
         sshd_exit: i32,
         fail_piped: bool,
         sshd_hangs: bool,
+        /// The client stops reading: the session exec fails as a closed host
+        /// stdout, with sshd still running.
+        client_gone: bool,
         release: ReleaseReply,
         calls: Arc<Mutex<Vec<&'static str>>>,
         execs: Arc<Mutex<Vec<ExecCall>>>,
         piped: Arc<Mutex<Vec<ExecCall>>>,
+        piped_workdirs: Arc<Mutex<Vec<Option<String>>>>,
         sshd_stdin: Arc<Mutex<Vec<u8>>>,
         store: FakeUpStore,
     }
@@ -393,10 +395,12 @@ mod tests {
                 sshd_exit: 0,
                 fail_piped: false,
                 sshd_hangs: false,
+                client_gone: false,
                 release: ReleaseReply::Prints(String::new()),
                 calls: Arc::default(),
                 execs: Arc::default(),
                 piped: Arc::default(),
+                piped_workdirs: Arc::default(),
                 sshd_stdin: Arc::default(),
                 store: FakeUpStore::default(),
             }
@@ -436,6 +440,10 @@ mod tests {
 
         fn piped(&self) -> Vec<ExecCall> {
             self.piped.lock().unwrap().clone()
+        }
+
+        fn piped_workdirs(&self) -> Vec<Option<String>> {
+            self.piped_workdirs.lock().unwrap().clone()
         }
     }
 
@@ -567,16 +575,22 @@ mod tests {
             _id: &str,
             cmd: &[String],
             user: Option<&str>,
+            workdir: Option<&str>,
             env: &[(String, SecretValue)],
             mut stdio: PipedStdio,
         ) -> BoxFut<'_, i32> {
             self.note("exec_piped");
+            self.piped_workdirs
+                .lock()
+                .unwrap()
+                .push(workdir.map(str::to_string));
             self.piped
                 .lock()
                 .unwrap()
                 .push((cmd.to_vec(), user.map(str::to_string), expose(env)));
             let fail = self.fail_piped;
             let hangs = self.sshd_hangs;
+            let client_gone = self.client_gone;
             let (out, err, exit) = (
                 self.sshd_stdout.clone(),
                 self.sshd_stderr.clone(),
@@ -588,11 +602,17 @@ mod tests {
                 if fail {
                     return Err(DevError::Runtime("exec refused".into()));
                 }
+                if client_gone {
+                    return Err(DevError::HostOutputClosed(
+                        std::io::ErrorKind::BrokenPipe.into(),
+                    ));
+                }
                 if hangs {
                     std::future::pending::<()>().await;
                 }
                 let mut input = Vec::new();
-                stdio.stdin.read_to_end(&mut input).await.unwrap();
+                let mut stdin = stdio.stdin.expect("ssh-proxy always forwards stdin");
+                stdin.read_to_end(&mut input).await.unwrap();
                 *stdin_seen.lock().unwrap() = input;
                 stdio.stdout.write_all(&out).await.unwrap();
                 stdio.stderr.write_all(&err).await.unwrap();
@@ -671,9 +691,10 @@ mod tests {
         let (stdout, stdout_seen) = capture();
         let (stderr, stderr_seen) = capture();
         let stdio = PipedStdio {
-            stdin: Box::new(std::io::Cursor::new(stdin.to_vec())),
+            stdin: Some(Box::new(std::io::Cursor::new(stdin.to_vec()))),
             stdout,
             stderr,
+            kill_on_output_failure: false,
         };
         let seen = Client {
             stdout: stdout_seen,
@@ -766,11 +787,17 @@ mod tests {
         assert!(runtime.execs().is_empty(), "{:?}", runtime.execs());
         let piped = runtime.piped();
         assert_eq!(piped.len(), 1);
+        assert_eq!(runtime.piped_workdirs(), vec![None]);
         let (cmd, user, env) = &piped[0];
         assert_eq!(user.as_deref(), Some("node"));
         assert_eq!(cmd[..2], ["/bin/sh", "-c"]);
         assert!(cmd[2].contains("'ssh'"), "recorded as an ssh session");
         assert!(cmd[2].contains(&session_script()));
+        assert!(
+            !cmd[2].contains("trap : INT QUIT"),
+            "only `dev exec`'s wrapper outlives an interrupt: {}",
+            cmd[2]
+        );
         assert_eq!(cmd.len(), 5, "no sshd or mount table override: {cmd:?}");
         assert!(cmd[4].starts_with("/dev/shm/dev-sshd-"), "{}", cmd[4]);
 
@@ -1071,6 +1098,45 @@ mod tests {
         assert_eq!(ended.elapsed, SIGNAL_AT + RELEASE_BUDGET);
     }
 
+    /// The ssh client going away leaves sshd running in the container, so the
+    /// proxy hangs up its own session, whose trap then clears the dir.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_went_away_hangs_up_the_session() {
+        let fx = fixture();
+        let mut runtime = running_with_env(&fx);
+        runtime.client_gone = true;
+        runtime.release = own_marker();
+
+        let ended = run_signalled(&fx, &runtime, &[]).await;
+
+        let error = ended.outcome.expect_err("the closed output is reported");
+        assert!(
+            matches!(
+                error.downcast_ref::<DevError>(),
+                Some(DevError::HostOutputClosed(_))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(runtime.calls(), ["exec_piped", "exec", "exec"]);
+        let kill = &runtime.execs()[1].0;
+        assert!(kill.iter().any(|word| word == "s:720:720"), "{kill:?}");
+    }
+
+    /// That release gives up on a daemon that stopped answering.
+    #[tokio::test(start_paused = true)]
+    async fn the_release_after_the_client_went_away_is_bounded() {
+        let fx = fixture();
+        let mut runtime = running_with_env(&fx);
+        runtime.client_gone = true;
+        runtime.release = ReleaseReply::Hangs;
+
+        let ended = run_signalled(&fx, &runtime, &[]).await;
+
+        assert!(ended.outcome.is_err());
+        assert_eq!(runtime.calls(), ["exec_piped", "exec"]);
+        assert_eq!(ended.elapsed, RELEASE_BUDGET);
+    }
+
     /// The session dir is the container's to remove: the only `rm -rf` is in
     /// the session exec's own trap, and nothing the host runs names the dir.
     #[tokio::test(start_paused = true)]
@@ -1162,7 +1228,7 @@ mod session_script_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     const PATIENCE: Duration = Duration::from_secs(10);

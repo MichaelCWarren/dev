@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 
 use crate::error::DevError;
-use crate::runtime::ContainerRuntime;
+use crate::runtime::{ContainerRuntime, ExecResult};
 
 /// Where a session's marker lives inside the container.
 ///
@@ -189,11 +189,20 @@ pub fn register_script(kind: SessionKind, host: &HostIdentity) -> String {
 ///
 /// Costs an image with `/bin/sh`. Callers that may run without one should be
 /// ready to fall back to the bare command, recording nothing.
+///
+/// Ctrl-C on a TTY exec signals the whole foreground group, this wrapper
+/// included. Left at the default, `dash` dies of it without running the
+/// cleanup, so the caller sees 130 whatever the command did and the record is
+/// left behind. Trapping rather than ignoring keeps the command's own SIGINT
+/// normal: a caught signal resets to the default across `exec`, while an
+/// ignored one is inherited. Only this wrapper traps: the other recorded
+/// scripts keep the signal handling they were written with.
 pub fn registered_command(cmd: &[String], kind: SessionKind, host: &HostIdentity) -> Vec<String> {
+    let recorded = recorded_script("\"$@\"", kind, host);
     let mut wrapped = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
-        recorded_script("\"$@\"", kind, host),
+        format!("{SURVIVE_INTERRUPT}\n{recorded}"),
         format!("dev-{}", kind.as_str()),
     ];
     wrapped.extend_from_slice(cmd);
@@ -220,6 +229,9 @@ pub fn recorded_script(body: &str, kind: SessionKind, host: &HostIdentity) -> St
     format!("{register}\n{body}\n__dev_rc=$?\n{unregister}exit $__dev_rc")
 }
 
+/// Keeps the `dev exec` wrapper alive through the terminal's interrupt keys.
+const SURVIVE_INTERRUPT: &str = "trap : INT QUIT";
+
 /// Remove a session's own marker on the way out.
 fn unregister_script() -> String {
     format!("rm -f {MARKER_PREFIX}$$ 2>/dev/null || :; ")
@@ -240,6 +252,17 @@ pub async fn read_markers<R: ContainerRuntime + ?Sized>(
     container_id: &str,
     user: Option<&str>,
 ) -> Result<Vec<SessionMarker>, DevError> {
+    let reply = read_marker_reply(runtime, container_id, user).await?;
+    Ok(parse_markers(&reply.stdout))
+}
+
+/// The raw reply of the marker read, for a caller that wants to judge it
+/// before parsing.
+pub async fn read_marker_reply<R: ContainerRuntime + ?Sized>(
+    runtime: &R,
+    container_id: &str,
+    user: Option<&str>,
+) -> Result<ExecResult, DevError> {
     let script = format!(
         "for f in {MARKER_PREFIX}*; do [ -f \"$f\" ] || continue; \
          if [ -d \"/proc/${{f#{MARKER_PREFIX}}}\" ]; then cat \"$f\"; else rm -f \"$f\"; fi; done"
@@ -250,8 +273,7 @@ pub async fn read_markers<R: ContainerRuntime + ?Sized>(
         script,
         MACHINERY_ARGV0.to_string(),
     ];
-    let result = runtime.exec(container_id, &cmd, user, None, &[]).await?;
-    Ok(parse_markers(&result.stdout))
+    runtime.exec(container_id, &cmd, user, None, &[]).await
 }
 
 /// Split marker output into the sessions whose client is gone and those still
@@ -323,6 +345,25 @@ pub async fn sweep<R: ContainerRuntime + ?Sized>(
     user: Option<&str>,
 ) -> Result<usize, DevError> {
     let markers = read_markers(runtime, container_id, user).await?;
+    reap_orphans(runtime, container_id, user, markers).await
+}
+
+/// Tell the user what a sweep collected, or that it could not look.
+pub(crate) fn report_sweep(result: Result<usize, DevError>) {
+    match result {
+        Ok(0) => {}
+        Ok(reaped) => eprintln!("dev: reaped {reaped} orphaned container session(s)"),
+        Err(e) => eprintln!("Warning: could not check for orphaned sessions: {e}"),
+    }
+}
+
+/// Reap the given sessions whose client is gone.
+pub async fn reap_orphans<R: ContainerRuntime + ?Sized>(
+    runtime: &R,
+    container_id: &str,
+    user: Option<&str>,
+    markers: Vec<SessionMarker>,
+) -> Result<usize, DevError> {
     if markers.is_empty() {
         return Ok(0);
     }
@@ -352,14 +393,59 @@ pub async fn release_own_sessions<R: ContainerRuntime + ?Sized>(
     user: Option<&str>,
     host_pid: u32,
 ) {
-    let Ok(markers) = read_markers(runtime, container_id, user).await else {
-        return;
-    };
+    let _ = try_release_own_sessions(runtime, container_id, user, host_pid).await;
+}
+
+async fn try_release_own_sessions<R: ContainerRuntime + ?Sized>(
+    runtime: &R,
+    container_id: &str,
+    user: Option<&str>,
+    host_pid: u32,
+) -> Result<(), DevError> {
+    let markers = read_markers(runtime, container_id, user).await?;
     let mine: Vec<SessionMarker> = markers
         .into_iter()
         .filter(|marker| marker.host_pid == host_pid)
         .collect();
-    let _ = kill_sessions(runtime, container_id, user, &mine, false).await;
+    kill_sessions(runtime, container_id, user, &mine, false).await?;
+    Ok(())
+}
+
+/// Bounds hanging up sessions on the way out, against a daemon that stopped
+/// answering.
+pub(crate) const RELEASE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`release_own_sessions`], given up on after [`RELEASE_BUDGET`]. Unlike it,
+/// a failure is warned about: these callers hang up a session that is still
+/// running, so one left behind is worth knowing of.
+pub async fn release_own_sessions_bounded<R: ContainerRuntime + ?Sized>(
+    runtime: &R,
+    container_id: &str,
+    user: Option<&str>,
+    host_pid: u32,
+) {
+    let release = try_release_own_sessions(runtime, container_id, user, host_pid);
+    if let Some(warning) = release_warning(release).await {
+        eprintln!("{warning}");
+    }
+}
+
+/// Run `release` for at most [`RELEASE_BUDGET`], returning the warning for a
+/// release that failed or ran out of time.
+async fn release_warning(
+    release: impl std::future::Future<Output = Result<(), DevError>>,
+) -> Option<String> {
+    match tokio::time::timeout(RELEASE_BUDGET, release).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!(
+            "Warning: could not hang up the container sessions this process started: {e}"
+        )),
+        Err(_) => Some(format!(
+            "Warning: gave up after {}s hanging up the container sessions this process \
+             started; they may still be running",
+            RELEASE_BUDGET.as_secs()
+        )),
+    }
 }
 
 /// Pair every recorded session with whether its client is still running.
@@ -509,7 +595,7 @@ fn sanitize(value: &str) -> String {
 /// truncated by a container that ran out of space. Guessing at one risks
 /// signalling a pid that was never ours, so it is dropped and left for the next
 /// sweep to read whole.
-fn parse_markers(stdout: &str) -> Vec<SessionMarker> {
+pub(crate) fn parse_markers(stdout: &str) -> Vec<SessionMarker> {
     stdout.lines().filter_map(parse_marker).collect()
 }
 
@@ -767,6 +853,172 @@ mod tests {
             assert!(!clean.contains(char::is_whitespace));
         }
         assert_eq!(sanitize(""), "-");
+    }
+
+    /// Ctrl-C on a TTY exec signals the wrapper along with the command. A
+    /// command that handles it and exits 0 must still report 0, and the
+    /// wrapper must live to clear its record. Needs `dash`, the shell that dies
+    /// of the interrupt at once; bash waits to see how the command ended.
+    #[test]
+    fn an_interrupt_to_the_whole_group_leaves_the_wrapper_to_clean_up() {
+        let Some(dash) = ["/bin/dash", "/usr/bin/dash"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+        else {
+            eprintln!("skipped: no dash on this host");
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let ready = dir.path().join("ready");
+        let command = [
+            dash,
+            "-c",
+            r#"trap 'exit 0' INT; : > "$1"; while :; do sleep 1; done"#,
+            "handles-interrupt",
+            ready.to_str().unwrap(),
+        ]
+        .map(String::from);
+        let host = HostIdentity {
+            pid: 4131,
+            start: "start".to_string(),
+            tty: "-".to_string(),
+        };
+        let mut wrapped = registered_command(&command, SessionKind::Exec, &host);
+        wrapped[0] = dash.to_string();
+
+        let (status, marker_left) = interrupt_once_ready(&wrapped, &ready);
+
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        assert!(!marker_left, "the wrapper must clear its own record");
+    }
+
+    /// Run `argv` in a process group of its own, send that group SIGINT once
+    /// `ready` exists, and report how it ended and whether its marker was left.
+    fn interrupt_once_ready(
+        argv: &[String],
+        ready: &std::path::Path,
+    ) -> (std::process::ExitStatus, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut spawned = SpawnedGroup::spawn(argv);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            spawned.marker.exists(),
+            "the wrapper should have recorded itself"
+        );
+        unsafe { libc::killpg(spawned.group(), libc::SIGINT) };
+        let status = spawned
+            .exit_status_by(deadline)
+            .expect("the wrapper did not exit after SIGINT");
+        (status, spawned.marker.exists())
+    }
+
+    /// A process group a test started, killed and reaped along with its
+    /// marker however the test ends, a failed assertion included.
+    struct SpawnedGroup {
+        leader: std::process::Child,
+        marker: std::path::PathBuf,
+        /// Once the leader is reaped its pid is free for reuse, so the group
+        /// is no longer this test's to signal.
+        reaped: bool,
+    }
+
+    impl SpawnedGroup {
+        fn spawn(argv: &[String]) -> Self {
+            use std::os::unix::process::CommandExt;
+            let leader = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let marker = std::path::PathBuf::from(format!("{MARKER_PREFIX}{}", leader.id()));
+            Self {
+                leader,
+                marker,
+                reaped: false,
+            }
+        }
+
+        fn group(&self) -> libc::pid_t {
+            self.leader.id() as libc::pid_t
+        }
+
+        fn exit_status_by(
+            &mut self,
+            deadline: std::time::Instant,
+        ) -> Option<std::process::ExitStatus> {
+            while std::time::Instant::now() < deadline {
+                if let Some(status) = self.leader.try_wait().unwrap() {
+                    self.reaped = true;
+                    return Some(status);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            None
+        }
+    }
+
+    impl Drop for SpawnedGroup {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe { libc::killpg(self.group(), libc::SIGKILL) };
+                let _ = self.leader.wait();
+            }
+            let _ = std::fs::remove_file(&self.marker);
+        }
+    }
+
+    #[test]
+    fn only_the_exec_wrapper_outlives_the_interrupt_keys() {
+        let host = HostIdentity {
+            pid: 4131,
+            start: "start".to_string(),
+            tty: "-".to_string(),
+        };
+        let wrapper = registered_command(&["true".to_string()], SessionKind::Exec, &host);
+        assert!(
+            wrapper[2].starts_with("trap : INT QUIT\n"),
+            "{}",
+            wrapper[2]
+        );
+        for kind in [SessionKind::Hook, SessionKind::Ssh, SessionKind::Forward] {
+            let script = recorded_script("body", kind, &host);
+            assert!(!script.contains("trap"), "{kind:?}: {script}");
+        }
+    }
+
+    /// A release that never answers is given up on at its budget, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_out_of_time_is_warned_about_at_its_budget() {
+        let started = tokio::time::Instant::now();
+
+        // Registered in the same first poll as the budget's own timer, so a
+        // deleted budget fails here instead of hanging the test.
+        let warning =
+            tokio::time::timeout(RELEASE_BUDGET * 2, release_warning(std::future::pending()))
+                .await
+                .expect("the release must give up within its budget");
+
+        assert_eq!(started.elapsed(), RELEASE_BUDGET);
+        let warning = warning.expect("running out of time is warned about");
+        assert!(warning.starts_with("Warning: gave up"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_is_warned_about() {
+        let failed = async { Err(DevError::Runtime("daemon refused".into())) };
+
+        let warning = release_warning(failed).await;
+
+        let warning = warning.expect("a failure is warned about");
+        assert!(warning.contains("daemon refused"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn a_release_that_worked_says_nothing() {
+        assert_eq!(release_warning(async { Ok(()) }).await, None);
     }
 
     #[test]

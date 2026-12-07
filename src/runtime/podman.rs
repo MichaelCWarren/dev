@@ -10,7 +10,7 @@ use crate::error::DevError;
 use crate::runtime::docker::{BollardRuntime, EXEC_STATUS_BUDGET};
 use crate::runtime::host_access::HostAccess;
 use crate::runtime::terminal_relay::{
-    HostTerminal, Pty, PtyMaster, RawModeGuard, SessionPeer, StdinReader, UnitFut,
+    HostTerminal, KeyHandling, Pty, PtyMaster, RawModeGuard, SessionPeer, StdinReader, UnitFut,
     drain_remaining_output, relay_terminal,
 };
 use crate::runtime::{
@@ -94,6 +94,31 @@ fn podman_exec_args(
 }
 
 impl PodmanRuntime {
+    /// Podman's HTTP API doesn't reliably support interactive TTY exec via
+    /// bollard, so this runs `podman exec -it` as a child instead.
+    fn exec_interactive_with(
+        &self,
+        id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+        keys: KeyHandling,
+    ) -> BoxFut<'_, i32> {
+        let id = id.to_string();
+        let cmd = cmd.to_vec();
+        let user = user.map(|u| u.to_string());
+        let workdir = workdir.map(|d| d.to_string());
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.expose().to_string()))
+            .collect();
+        Box::pin(async move {
+            self.exec_interactive_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env, keys)
+                .await
+        })
+    }
+
     /// Runs `podman exec -it` as a child of `dev` on a pty `dev` owns, and
     /// relays the user's terminal against it the same way every other
     /// runtime's interactive session does.
@@ -104,6 +129,7 @@ impl PodmanRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, String)],
+        keys: KeyHandling,
     ) -> Result<i32, DevError> {
         let names: Vec<String> = env.iter().map(|(key, _)| key.clone()).collect();
         let args = podman_exec_args(id, cmd, user, workdir, &names);
@@ -137,7 +163,7 @@ impl PodmanRuntime {
         let mut stdin = StdinReader::spawn()?;
         let host = HostTerminal::for_process(stdin.chunks())?;
 
-        run_session(host, pty, child, peer).await
+        run_session(host, pty, child, peer, keys).await
 
         // _raw_guard is dropped here, restoring the terminal.
     }
@@ -196,12 +222,13 @@ async fn run_session(
     pty: Pty,
     mut child: Child,
     peer: PodmanSessionPeer<'_>,
+    keys: KeyHandling,
 ) -> Result<i32, DevError> {
     let input = pty.master();
     let output = pty.master();
 
     let end = tokio::select! {
-        result = relay_terminal(&mut host, input, output, &peer) => {
+        result = relay_terminal(&mut host, input, output, &peer, keys) => {
             result?;
             SessionEnd::Relay
         }
@@ -346,20 +373,18 @@ impl ContainerRuntime for PodmanRuntime {
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
     ) -> BoxFut<'_, i32> {
-        // Podman's HTTP API doesn't reliably support interactive TTY exec via
-        // bollard; run `podman exec -it` as a child on a pty `dev` owns instead.
-        let id = id.to_string();
-        let cmd = cmd.to_vec();
-        let user = user.map(|u| u.to_string());
-        let workdir = workdir.map(|d| d.to_string());
-        let env: Vec<(String, String)> = env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.expose().to_string()))
-            .collect();
-        Box::pin(async move {
-            self.exec_interactive_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env)
-                .await
-        })
+        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Rewrite)
+    }
+
+    fn exec_interactive_raw(
+        &self,
+        id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+    ) -> BoxFut<'_, i32> {
+        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Raw)
     }
 
     fn inspect_container(&self, id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -409,10 +434,11 @@ impl ContainerRuntime for PodmanRuntime {
         id: &str,
         cmd: &[String],
         user: Option<&str>,
+        workdir: Option<&str>,
         env: &[(String, SecretValue)],
         stdio: PipedStdio,
     ) -> BoxFut<'_, i32> {
-        self.0.exec_piped(id, cmd, user, env, stdio)
+        self.0.exec_piped(id, cmd, user, workdir, env, stdio)
     }
 
     fn container_env(&self, id: &str) -> BoxFut<'_, Vec<String>> {
@@ -897,9 +923,11 @@ mod tests {
                 size: || None,
             };
 
-            let code = run_session(host, pty, child, peer).await.expect(
-                "the session must settle on an exit code, not time out waiting for the child",
-            );
+            let code = run_session(host, pty, child, peer, KeyHandling::Rewrite)
+                .await
+                .expect(
+                    "the session must settle on an exit code, not time out waiting for the child",
+                );
             assert_eq!(
                 code,
                 128 + libc::SIGHUP,
@@ -907,6 +935,78 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// Sends `keys` to a child that stores the first `take` bytes it reads from
+    /// its pty, and returns what the child saw plus the session's exit code.
+    async fn bytes_the_child_receives(
+        keys: &[u8],
+        take: usize,
+        handling: KeyHandling,
+    ) -> (i32, Vec<u8>) {
+        let mut pty = Pty::open().expect("open pty");
+        let slave = pty.take_slave().expect("slave present after open");
+        let dir = tempfile::TempDir::new().unwrap();
+        let got = dir.path().join("got");
+        let script = format!("head -c {take} > \"$0\"");
+        let child = spawn_on_slave(
+            "/bin/sh",
+            &["-c".to_string(), script, got.to_string_lossy().into_owned()],
+            vec![],
+            &slave,
+        )
+        .expect("spawn must succeed");
+        drop(slave);
+
+        let socket_path = dir.path().join("podman-session-test.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let bollard = BollardRuntime::connect_to_socket(&socket_path.to_string_lossy())
+            .expect("building a bollard client must not need a live daemon");
+        let peer = PodmanSessionPeer {
+            bollard: &bollard,
+            container: "unused".to_string(),
+            user: None,
+            master: pty.master(),
+        };
+
+        let (keys_tx, mut keys_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        keys_tx.send(keys.to_vec()).await.unwrap();
+        let host = HostTerminal {
+            keys: &mut keys_rx,
+            stdout: tokio::io::stdout(),
+            winch: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                .expect("SIGWINCH registration must succeed in a test binary"),
+            size: || None,
+        };
+
+        let code = run_session(host, pty, child, peer, handling)
+            .await
+            .expect("the session must settle on an exit code");
+        drop(keys_tx);
+        (
+            code,
+            std::fs::read(&got).expect("the child must have written its file"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_raw_session_hands_the_child_untranslated_keys() {
+        let (code, got) =
+            bounded(bytes_the_child_receives(b"\x1b[13;2u", 7, KeyHandling::Raw)).await;
+        assert_eq!(code, 0);
+        assert_eq!(got, b"\x1b[13;2u");
+    }
+
+    #[tokio::test]
+    async fn a_rewriting_session_hands_the_child_a_plain_cr() {
+        let (code, got) = bounded(bytes_the_child_receives(
+            b"\x1b[13;2u",
+            1,
+            KeyHandling::Rewrite,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(got, b"\r");
     }
 
     #[tokio::test]
@@ -929,8 +1029,17 @@ mod tests {
 
         let (code, stdout, stderr) = run_captured_piped(
             std::time::Duration::from_secs(20),
-            Box::new(&b"ping"[..]),
-            |stdio| (&runtime as &dyn ContainerRuntime).exec_piped("c1", &cmd, None, &[], stdio),
+            Some(Box::new(&b"ping"[..])),
+            |stdio| {
+                (&runtime as &dyn ContainerRuntime).exec_piped(
+                    "c1",
+                    &cmd,
+                    None,
+                    Some("/workspace"),
+                    &[],
+                    stdio,
+                )
+            },
         )
         .await;
         let env = (&runtime as &dyn ContainerRuntime)
@@ -938,6 +1047,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(daemon.create_body()["WorkingDir"], "/workspace");
         assert_eq!(code.unwrap(), 3);
         assert_eq!(stdout, b"pong");
         assert_eq!(stderr, b"warn");

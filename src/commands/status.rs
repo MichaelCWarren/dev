@@ -65,15 +65,7 @@ pub async fn run(
         let items: Vec<serde_json::Value> = containers
             .iter()
             .zip(&sessions)
-            .map(|(c, sessions)| {
-                serde_json::json!({
-                    "id": c.id,
-                    "name": c.name,
-                    "state": format!("{:?}", c.state),
-                    "image": c.image,
-                    "sessions": listed(sessions).iter().map(session_json).collect::<Vec<_>>(),
-                })
-            })
+            .map(|(c, sessions)| container_json(c, sessions))
             .collect();
         let output = serde_json::json!({
             "containers": items,
@@ -101,15 +93,15 @@ pub async fn run(
     Ok(())
 }
 
-/// One container's recorded sessions, or `None` for a read that failed.
-type ContainerSessions = Option<Vec<(SessionMarker, bool)>>;
+/// One container's recorded sessions, or the message of the read that failed.
+type ContainerSessions = Result<Vec<(SessionMarker, bool)>, String>;
 
 /// Read each running container's recorded sessions.
 ///
-/// Informational, so a container that cannot be read contributes nothing to
-/// the printed status rather than failing the status the user asked for. The
-/// failure is still carried, because to the pill it is not the same as zero
-/// live shells. A container that is not running has none to read.
+/// A container that cannot be read does not fail the status. The error is
+/// kept, because to the pill it is not the same as zero live shells, and it
+/// is reported as `sessionsError` in JSON or as a warning otherwise. A
+/// container that is not running has none to read.
 async fn collect_sessions(
     runtime: &dyn ContainerRuntime,
     containers: &[ContainerInfo],
@@ -117,19 +109,27 @@ async fn collect_sessions(
     let mut per_container = Vec::with_capacity(containers.len());
     for container in containers {
         let sessions = if container.state == ContainerState::Running {
-            session::list_sessions(runtime, &container.id, None)
-                .await
-                .ok()
+            running_sessions(runtime, &container.id).await
         } else {
-            Some(Vec::new())
+            Ok(Vec::new())
         };
         per_container.push(sessions);
     }
     per_container
 }
 
-/// What to print for one container. A read that failed shows nothing, the
-/// same as a container with no sessions.
+/// A running container's sessions. An image with no `/bin/sh` has none: every
+/// session is recorded through it. A daemon reporting that as a status (127)
+/// already parses as no markers; one that declines the read outright is caught here.
+async fn running_sessions(runtime: &dyn ContainerRuntime, container_id: &str) -> ContainerSessions {
+    match session::list_sessions(runtime, container_id, None).await {
+        Err(e) if runtime.exec_reports_missing_command(&e) => Ok(Vec::new()),
+        read => read.map_err(|e| e.to_string()),
+    }
+}
+
+/// What to list for one container. A failed read lists nothing; its error is
+/// reported separately.
 fn listed(sessions: &ContainerSessions) -> &[(SessionMarker, bool)] {
     sessions.as_deref().unwrap_or(&[])
 }
@@ -146,7 +146,7 @@ fn pill_evidence<'a>(
         .zip(sessions)
         .find(|(c, _)| c.state == ContainerState::Running)
     {
-        Some((_, sessions)) => sessions.as_deref(),
+        Some((_, sessions)) => sessions.as_deref().ok(),
         None => Some(&[]),
     }
 }
@@ -190,6 +190,20 @@ async fn repaint_session_pill(
     cmux.flush().await;
 }
 
+fn container_json(container: &ContainerInfo, sessions: &ContainerSessions) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "id": container.id,
+        "name": container.name,
+        "state": format!("{:?}", container.state),
+        "image": container.image,
+        "sessions": listed(sessions).iter().map(session_json).collect::<Vec<_>>(),
+    });
+    if let Err(message) = sessions {
+        value["sessionsError"] = serde_json::Value::from(message.as_str());
+    }
+    value
+}
+
 fn session_json(entry: &(SessionMarker, bool)) -> serde_json::Value {
     let (marker, live) = entry;
     serde_json::json!({
@@ -201,12 +215,33 @@ fn session_json(entry: &(SessionMarker, bool)) -> serde_json::Value {
     })
 }
 
+fn session_read_warnings(
+    containers: &[ContainerInfo],
+    sessions: &[ContainerSessions],
+) -> Vec<String> {
+    containers
+        .iter()
+        .zip(sessions)
+        .filter_map(|(container, sessions)| match sessions {
+            Err(message) => Some(format!(
+                "Warning: could not read sessions in {}: {message}",
+                container.name
+            )),
+            Ok(_) => None,
+        })
+        .collect()
+}
+
 /// Show which sessions belong to a client that is still around.
 ///
 /// Told apart by the client's terminal, because from inside the container every
 /// session looks the same — identical command, identical state, no way to know
 /// which one the user is sitting in front of.
 fn print_sessions(containers: &[ContainerInfo], sessions: &[ContainerSessions]) {
+    crate::commands::print_warnings(
+        &mut std::io::stderr(),
+        session_read_warnings(containers, sessions),
+    );
     let total: usize = sessions.iter().map(|sessions| listed(sessions).len()).sum();
     if total == 0 {
         return;
@@ -231,7 +266,9 @@ fn print_sessions(containers: &[ContainerInfo], sessions: &[ContainerSessions]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{ContainerSessions, collect_sessions, pill_evidence};
+    use super::{
+        ContainerSessions, collect_sessions, container_json, pill_evidence, session_read_warnings,
+    };
     use crate::commands::shell::{SessionPill, session_pill_action};
     use crate::devcontainer::secrets::SecretValue;
     use crate::error::DevError;
@@ -250,17 +287,40 @@ mod tests {
     /// either the recorded markers or a failure.
     struct StatusFakeRuntime {
         reply: Option<String>,
+        exit_code: i32,
+        /// Stands in for an image with no `/bin/sh`, which the daemon
+        /// declines to exec.
+        without_a_shell: bool,
     }
 
     impl StatusFakeRuntime {
         fn answering(reply: &str) -> Self {
             Self {
                 reply: Some(reply.to_string()),
+                exit_code: 0,
+                without_a_shell: false,
             }
         }
 
+        fn exiting(mut self, exit_code: i32) -> Self {
+            self.exit_code = exit_code;
+            self
+        }
+
         fn failing() -> Self {
-            Self { reply: None }
+            Self {
+                reply: None,
+                exit_code: 0,
+                without_a_shell: false,
+            }
+        }
+
+        fn without_a_shell() -> Self {
+            Self {
+                reply: None,
+                exit_code: 0,
+                without_a_shell: true,
+            }
         }
     }
 
@@ -302,16 +362,27 @@ mod tests {
             _workdir: Option<&str>,
             _env: &[(String, SecretValue)],
         ) -> BoxFut<'_, ExecResult> {
+            if self.without_a_shell {
+                return Box::pin(async {
+                    Err(DevError::Runtime(
+                        r#"exec: "/bin/sh": no such file or directory"#.into(),
+                    ))
+                });
+            }
             let Some(stdout) = self.reply.clone() else {
                 return Box::pin(async { Err(DevError::Runtime("session read failed".into())) });
             };
+            let exit_code = self.exit_code;
             Box::pin(async move {
                 Ok(ExecResult {
-                    exit_code: 0,
+                    exit_code,
                     stdout,
                     stderr: String::new(),
                 })
             })
+        }
+        fn exec_reports_missing_command(&self, error: &DevError) -> bool {
+            matches!(error, DevError::Runtime(message) if message.contains("no such file"))
         }
         fn exec_interactive(
             &self,
@@ -363,7 +434,7 @@ mod tests {
         let containers = vec![container(ContainerState::Running)];
         let sessions = collect_sessions(&StatusFakeRuntime::failing(), &containers).await;
 
-        assert!(sessions[0].is_none(), "{sessions:?}");
+        assert!(sessions[0].is_err(), "{sessions:?}");
         assert!(matches!(
             session_pill_action(
                 pill_evidence(&containers, &sessions),
@@ -382,7 +453,7 @@ mod tests {
         let marker = format!("720 720 {} - shell ttys001", std::process::id());
         let sessions = collect_sessions(&StatusFakeRuntime::answering(&marker), &containers).await;
 
-        assert_eq!(sessions[0].as_deref().map(<[_]>::len), Some(1));
+        assert_eq!(sessions[0].as_deref().ok().map(<[_]>::len), Some(1));
     }
 
     /// A container that is not running has no sessions to read, and nothing
@@ -392,7 +463,7 @@ mod tests {
         let containers = vec![container(ContainerState::Stopped)];
         let sessions = collect_sessions(&StatusFakeRuntime::failing(), &containers).await;
 
-        assert_eq!(sessions[0].as_deref(), Some(&[][..]));
+        assert_eq!(sessions[0].as_deref().ok(), Some(&[][..]));
     }
 
     /// `kill -9` a shell, then `dev down`: the pill is stranded and there is
@@ -402,7 +473,7 @@ mod tests {
     fn no_running_container_is_evidence_of_zero_shells() {
         for containers in [vec![], vec![container(ContainerState::Stopped)]] {
             let sessions: Vec<ContainerSessions> =
-                containers.iter().map(|_| Some(Vec::new())).collect();
+                containers.iter().map(|_| Ok(Vec::new())).collect();
             assert!(
                 matches!(
                     session_pill_action(
@@ -417,5 +488,111 @@ mod tests {
                 "{containers:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_container_lists_its_sessions_with_no_error_key() {
+        let pid = std::process::id();
+        let reply = format!("720 720 {pid} - exec ttys001\n731 731 0 - shell ttys002");
+        let containers = vec![container(ContainerState::Running)];
+        let sessions = collect_sessions(&StatusFakeRuntime::answering(&reply), &containers).await;
+
+        assert_eq!(
+            container_json(&containers[0], &sessions[0]),
+            serde_json::json!({
+                "id": "container-id",
+                "name": "container",
+                "state": "Running",
+                "image": "ubuntu:24.04",
+                "sessions": [
+                    {"kind": "exec", "containerPid": 720, "hostPid": pid, "hostTty": "ttys001", "live": true},
+                    {"kind": "shell", "containerPid": 731, "hostPid": 0, "hostTty": "ttys002", "live": false},
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_read_reports_its_error_beside_an_empty_list() {
+        let containers = vec![container(ContainerState::Running)];
+        let sessions = collect_sessions(&StatusFakeRuntime::failing(), &containers).await;
+
+        assert_eq!(
+            container_json(&containers[0], &sessions[0]),
+            serde_json::json!({
+                "id": "container-id",
+                "name": "container",
+                "state": "Running",
+                "image": "ubuntu:24.04",
+                "sessions": [],
+                "sessionsError": "Container runtime error: session read failed",
+            })
+        );
+    }
+
+    /// No session can be recorded in an image without `/bin/sh`, so the
+    /// failed read is not worth a warning on every `dev status`.
+    #[tokio::test]
+    async fn a_container_without_a_shell_reports_no_sessions_and_no_error() {
+        let containers = vec![container(ContainerState::Running)];
+        let sessions = collect_sessions(&StatusFakeRuntime::without_a_shell(), &containers).await;
+
+        assert_eq!(
+            container_json(&containers[0], &sessions[0]),
+            serde_json::json!({
+                "id": "container-id",
+                "name": "container",
+                "state": "Running",
+                "image": "ubuntu:24.04",
+                "sessions": [],
+            })
+        );
+    }
+
+    /// The other shape a missing shell takes: Docker Desktop accepts the exec
+    /// and reports the start failure as status 127 on stdout.
+    #[tokio::test]
+    async fn a_missing_shell_reported_as_a_status_reads_as_no_sessions() {
+        let containers = vec![container(ContainerState::Running)];
+        let reply = "OCI runtime exec failed: exec failed: unable to start container process: \
+                     exec: \"/bin/sh\": stat /bin/sh: no such file or directory";
+        let runtime = StatusFakeRuntime::answering(reply).exiting(127);
+        let sessions = collect_sessions(&runtime, &containers).await;
+
+        assert_eq!(sessions[0].as_deref().ok(), Some(&[][..]));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_container_reports_no_sessions_and_no_error() {
+        let containers = vec![container(ContainerState::Stopped)];
+        let sessions = collect_sessions(&StatusFakeRuntime::failing(), &containers).await;
+
+        assert_eq!(
+            container_json(&containers[0], &sessions[0]),
+            serde_json::json!({
+                "id": "container-id",
+                "name": "container",
+                "state": "Stopped",
+                "image": "ubuntu:24.04",
+                "sessions": [],
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_session_read_is_warned_about_by_container_name() {
+        let containers = vec![
+            container(ContainerState::Running),
+            ContainerInfo {
+                name: "other".to_string(),
+                ..container(ContainerState::Running)
+            },
+        ];
+        let sessions: Vec<ContainerSessions> = vec![Err("boom".to_string()), Ok(Vec::new())];
+
+        assert_eq!(
+            session_read_warnings(&containers, &sessions),
+            vec!["Warning: could not read sessions in container: boom".to_string()]
+        );
     }
 }

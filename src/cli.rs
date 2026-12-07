@@ -115,8 +115,16 @@ pub enum Command {
         #[arg(short = 'u', long)]
         user: Option<String>,
 
+        /// Forward this process's stdin to the command, which otherwise reads EOF
+        #[arg(short = 'i', long)]
+        interactive: bool,
+
+        /// Allocate a TTY (needs -i)
+        #[arg(short = 't', long)]
+        tty: bool,
+
         /// Command to run
-        #[arg(required = true)]
+        #[arg(required = true, trailing_var_arg = true)]
         cmd: Vec<String>,
     },
 
@@ -388,6 +396,68 @@ mod tests {
             cli.command,
             Command::SshProxy { workspace_hash } if workspace_hash == "0123456789abcdef"
         ));
+    }
+
+    /// `(user, interactive, tty, cmd)` of a `dev exec` command line.
+    fn parsed_exec(args: &[&str]) -> (Option<String>, bool, bool, Vec<String>) {
+        let Command::Exec {
+            user,
+            interactive,
+            tty,
+            cmd,
+            ..
+        } = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected exec");
+        };
+        (user, interactive, tty, cmd)
+    }
+
+    #[test]
+    fn exec_takes_dash_i_before_the_command_and_leaves_later_flags_to_it() {
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "-i", "cat"]),
+            (None, true, false, vec!["cat".to_string()])
+        );
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "python", "-i"]),
+            (
+                None,
+                false,
+                false,
+                vec!["python".to_string(), "-i".to_string()]
+            )
+        );
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "-u", "root", "-i", "--", "ls", "-la"]),
+            (
+                Some("root".to_string()),
+                true,
+                false,
+                vec!["ls".to_string(), "-la".to_string()]
+            )
+        );
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "cat"]),
+            (None, false, false, vec!["cat".to_string()])
+        );
+    }
+
+    #[test]
+    fn exec_takes_combined_and_separate_tty_flags() {
+        let bash = vec!["bash".to_string()];
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "-it", "--", "bash"]),
+            (None, true, true, bash.clone())
+        );
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "-i", "-t", "--", "bash"]),
+            (None, true, true, bash.clone())
+        );
+        assert_eq!(
+            parsed_exec(&["dev", "exec", "-t", "--", "bash"]),
+            (None, false, true, bash)
+        );
     }
 
     fn parsed_runtime(args: &[&str]) -> Option<String> {
