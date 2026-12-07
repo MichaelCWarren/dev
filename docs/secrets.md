@@ -197,8 +197,9 @@ the moment you need one.
 
 ### Variable substitution
 
-References go through the same variable expansion `runArgs` gets, at the
-validation point on `dev up`, so no provider ever sees an unexpanded string.
+References are expanded where they are validated: on `dev up`, and again for
+every `dev exec`, `dev shell` and ssh session, with the same context `runArgs`
+gets. No provider ever sees an unexpanded string.
 
 ```json
 {
@@ -226,8 +227,12 @@ Supported variables:
 | `${containerEnv:VAR}` / `${remoteEnv:VAR}` | expanded using the remote user |
 | `${localWorkspaceFolder}` | workspace path on the host |
 | `${localWorkspaceFolderBasename}` | basename of the workspace path |
-| `${containerWorkspaceFolder}` | the default container path `/workspaces/<basename>`; in `secrets.json` it does not follow `workspaceFolder` |
-| `${containerWorkspaceFolderBasename}` | basename of that default container path |
+| `${containerWorkspaceFolder}` | the container workspace folder: `workspaceFolder`, else the `workspaceMount` target outside Compose, else `/workspaces/<basename>`, resolved for the declared `remoteUser` |
+| `${containerWorkspaceFolderBasename}` | basename of the container workspace folder |
+
+A `workspaceFolder` built from `${containerEnv:HOME}` resolves for the declared
+`remoteUser` (root's home when none is declared), and `dev exec --user` does not
+change it.
 
 Substitution reaches the reference body in **both** spellings — the shorthand
 string and the object form's `ref` — plus every **top-level string** provider

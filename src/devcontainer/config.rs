@@ -347,7 +347,7 @@ impl DevcontainerConfig {
     /// `workspaceFolder`, else (not on Compose) the `workspaceMount` target,
     /// else `/workspaces/<basename>`.
     ///
-    /// Known limit: steps before the image exists (runArgs, `compose build`)
+    /// Known limit: steps before the image exists (runArgs, secrets, `compose build`)
     /// pass the declared `remoteUser`, so they agree with later steps only when
     /// one is declared or the folder has no user-dependent variable.
     pub fn container_workspace_folder(&self, host: &Path, remote_user: Option<&str>) -> String {
@@ -372,6 +372,13 @@ impl DevcontainerConfig {
             remote_user,
             self.container_workspace_folder(host, remote_user),
         )
+    }
+
+    /// [`Self::variable_context`] for the declared `remoteUser`. Steps that run
+    /// before the image exists, or must agree with them (runArgs, secrets),
+    /// can only see the declared user.
+    pub fn declared_variable_context<'a>(&'a self, host: &'a Path) -> VariableContext<'a> {
+        self.variable_context(host, self.remote_user.as_deref())
     }
 
     /// The env vars Docker Compose interpolates `${localWorkspaceFolder}` and
@@ -807,8 +814,7 @@ mod workspace_mount_tests {
     #[test]
     fn workspace_mount_substitutes_user_dependent_vars() {
         // ${containerEnv:HOME} must resolve against the effective remote
-        // user's container env, not the host. This is the case the
-        // _with_user variant of substitute_variables was added to handle.
+        // user's container env, not the host.
         let host = PathBuf::from("/home/user/my-project");
         let mut config = cfg(
             None,

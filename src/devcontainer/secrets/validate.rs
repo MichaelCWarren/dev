@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use super::file;
 use super::provider::ProviderRegistry;
 use super::reference::{ResolveTime, SecretRef};
-use crate::devcontainer::variables::substitute_variables_with_user;
+use crate::devcontainer::VariableContext;
 use crate::error::DevError;
 use crate::util::paths::DevHome;
 
@@ -105,9 +105,8 @@ impl ValidatedSecrets {
 /// Load, validate, and variable-substitute the `secrets.json` beside
 /// `config_path`, merged over `~/.dev/base/secrets.json`.
 ///
-/// `workspace` and `remote_user` exist only for substitution and are the same
-/// two values the `runArgs` substitution passes, so one rule covers the whole
-/// config.
+/// `vars` is the substitution context; callers get it from
+/// [`crate::devcontainer::DevcontainerConfig::declared_variable_context`], so one rule covers the whole config.
 ///
 /// `compose` applies the Compose rule that a base-file `create` entry resolves
 /// at `up`, here, so every reader of a Compose workspace agrees on it.
@@ -119,16 +118,14 @@ impl ValidatedSecrets {
 pub fn validate_secrets_for_config(
     dev_home: &DevHome,
     config_path: &Path,
-    workspace: &Path,
-    remote_user: Option<&str>,
+    vars: &VariableContext,
     compose: bool,
     registry: &ProviderRegistry,
 ) -> Result<ValidatedSecrets, DevError> {
     validate_secrets_at(
         dev_home,
         super::discovery::secrets_path_beside(config_path),
-        workspace,
-        remote_user,
+        vars,
         compose,
         registry,
     )
@@ -143,8 +140,7 @@ pub fn validate_secrets_for_config(
 pub fn validate_secrets_at(
     dev_home: &DevHome,
     path: Option<PathBuf>,
-    workspace: &Path,
-    remote_user: Option<&str>,
+    vars: &VariableContext,
     compose: bool,
     registry: &ProviderRegistry,
 ) -> Result<ValidatedSecrets, DevError> {
@@ -157,7 +153,7 @@ pub fn validate_secrets_at(
         .collect();
     let mut entries = merge_layers(&layers)?;
     check_providers(entries.iter().map(|(r, _)| r), registry)?;
-    substitute_entries(entries.iter_mut().map(|(r, _)| r), workspace, remote_user)?;
+    substitute_entries(entries.iter_mut().map(|(r, _)| r), vars)?;
     let mut validated = ValidatedSecrets {
         sources: layers,
         entries,
@@ -216,15 +212,14 @@ fn check_providers<'a>(
 /// identically whether or not the body had variables in it.
 fn substitute_entries<'a>(
     entries: impl Iterator<Item = &'a mut SecretRef>,
-    workspace: &Path,
-    remote_user: Option<&str>,
+    vars: &VariableContext,
 ) -> Result<(), DevError> {
     for entry in entries {
         // An option that expands to the empty string keeps its key with an empty
         // value; only an empty reference body is an error. The asymmetry is
         // deliberate: an empty `account` or `cwd` is coherent, an empty locator
         // is not.
-        entry.substitute(|s| substitute_variables_with_user(s, workspace, remote_user))?;
+        entry.substitute(|s| vars.substitute(s))?;
     }
     Ok(())
 }
@@ -246,6 +241,7 @@ pub(crate) fn write_base_secrets(home: &DevHome, secrets: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devcontainer::DevcontainerConfig;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath};
     use std::ffi::OsStr;
     use std::fs;
@@ -288,7 +284,13 @@ mod tests {
 
     fn validate_with(home: &DevHome, f: &Fixture) -> Result<ValidatedSecrets, DevError> {
         let registry = registry(&f.workspace);
-        validate_secrets_for_config(home, &f.config_path, &f.workspace, None, false, &registry)
+        validate_secrets_for_config(
+            home,
+            &f.config_path,
+            &VariableContext::with_default_folder(&f.workspace, None),
+            false,
+            &registry,
+        )
     }
 
     #[test]
@@ -306,8 +308,7 @@ mod tests {
         let validated = validate_secrets_for_config(
             &home,
             &config_path,
-            dir.path(),
-            None,
+            &VariableContext::with_default_folder(dir.path(), None),
             false,
             &registry(dir.path()),
         )
@@ -359,8 +360,7 @@ mod tests {
         validate_secrets_for_config(
             &no_base(&f.workspace),
             &f.config_path,
-            &f.workspace,
-            None,
+            &VariableContext::with_default_folder(&f.workspace, None),
             false,
             &registry,
         )
@@ -384,8 +384,7 @@ mod tests {
         let validated = validate_secrets_for_config(
             &no_base(dir.path()),
             &config_path,
-            dir.path(),
-            None,
+            &VariableContext::with_default_folder(dir.path(), None),
             false,
             &registry,
         )
@@ -472,8 +471,7 @@ mod tests {
         let validated = validate_secrets_for_config(
             &no_base(&f.workspace),
             &f.config_path,
-            &f.workspace,
-            None,
+            &VariableContext::with_default_folder(&f.workspace, None),
             false,
             &registry,
         )
@@ -685,8 +683,7 @@ mod tests {
         let validated = validate_secrets_at(
             &home,
             Some(override_file),
-            &f.workspace,
-            None,
+            &VariableContext::with_default_folder(&f.workspace, None),
             false,
             &registry(&f.workspace),
         )
@@ -753,8 +750,7 @@ mod tests {
             validate_secrets_for_config(
                 &home,
                 &f.config_path,
-                &f.workspace,
-                None,
+                &VariableContext::with_default_folder(&f.workspace, None),
                 compose,
                 &registry,
             )
@@ -777,5 +773,74 @@ mod tests {
         let plain = validate(false);
         assert!(plain.downgraded_to_up().is_empty());
         assert_eq!(plain.entries_at(ResolveTime::Up).count(), 0);
+    }
+
+    fn validate_with_config(config_json: &str, secrets: &str) -> (Fixture, ValidatedSecrets) {
+        let f = fixture(secrets);
+        fs::write(&f.config_path, config_json).unwrap();
+        let config: DevcontainerConfig = serde_json::from_str(config_json).unwrap();
+        let validated = validate_secrets_for_config(
+            &no_base(&f.workspace),
+            &f.config_path,
+            &config.declared_variable_context(&f.workspace),
+            false,
+            &registry(&f.workspace),
+        )
+        .unwrap();
+        (f, validated)
+    }
+
+    const TOKEN_UNDER_WORKSPACE_FOLDER: &str =
+        r#"{"version":1,"secrets":{"TOKEN":"file://${containerWorkspaceFolder}/token"}}"#;
+
+    #[test]
+    fn container_workspace_folder_follows_workspace_folder() {
+        let (f, validated) = validate_with_config(
+            r#"{"image":"ubuntu:24.04","workspaceFolder":"${localWorkspaceFolder}"}"#,
+            TOKEN_UNDER_WORKSPACE_FOLDER,
+        );
+
+        assert_eq!(
+            validated.entries()[0].reference(),
+            format!("{}/token", f.workspace.display())
+        );
+    }
+
+    #[test]
+    fn container_workspace_folder_defaults_without_workspace_folder() {
+        let (f, validated) =
+            validate_with_config(r#"{"image":"ubuntu:24.04"}"#, TOKEN_UNDER_WORKSPACE_FOLDER);
+
+        assert_eq!(
+            validated.entries()[0].reference(),
+            format!(
+                "{}/token",
+                crate::devcontainer::variables::default_container_workspace_folder(&f.workspace)
+            )
+        );
+    }
+
+    #[test]
+    fn container_workspace_folder_basename_follows_workspace_folder() {
+        let (_f, validated) = validate_with_config(
+            r#"{"image":"ubuntu:24.04","workspaceFolder":"/srv/app"}"#,
+            r#"{"version":1,"secrets":{"T":{"provider":"env","ref":"${containerWorkspaceFolderBasename}","cwd":"${containerWorkspaceFolderBasename}"}}}"#,
+        );
+
+        let entry = validated.entries()[0];
+        assert_eq!(entry.reference(), "app");
+        assert_eq!(entry.option_str("cwd").unwrap(), Some("app"));
+    }
+
+    #[test]
+    fn container_workspace_folder_resolves_for_the_declared_user() {
+        let (_f, validated) = validate_with_config(
+            r#"{"image":"ubuntu:24.04","remoteUser":"vscode","workspaceFolder":"${containerEnv:HOME}/src"}"#,
+            r#"{"version":1,"secrets":{"T":{"provider":"file","ref":"${containerWorkspaceFolder}/t","home":"${containerEnv:HOME}"}}}"#,
+        );
+
+        let entry = validated.entries()[0];
+        assert_eq!(entry.reference(), "/home/vscode/src/t");
+        assert_eq!(entry.option_str("home").unwrap(), Some("/home/vscode"));
     }
 }

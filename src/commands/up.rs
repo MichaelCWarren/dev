@@ -442,7 +442,7 @@ pub(crate) async fn run_with_runtime_with_providers(
     // image inspection. User-dependent HOME expansion, the container
     // workspace folder included, can therefore differ from the later
     // substitution that uses image metadata.
-    let run_args_vars = config.variable_context(workspace, config.remote_user.as_deref());
+    let run_args_vars = config.declared_variable_context(workspace);
     let run_args: Vec<String> = config
         .run_args
         .as_deref()
@@ -1238,8 +1238,7 @@ fn validate_workspace_secrets(
     Ok(validate_secrets_at(
         dev_home,
         path,
-        workspace,
-        config.remote_user.as_deref(),
+        &config.declared_variable_context(workspace),
         config.is_compose(),
         providers,
     )?)
@@ -1549,8 +1548,7 @@ fn override_up_key_warnings_for(
     let sidecar = validate_secrets_for_config(
         dev_home,
         config_path,
-        workspace,
-        config.remote_user.as_deref(),
+        &config.declared_variable_context(workspace),
         config.is_compose(),
         providers,
     );
@@ -3427,8 +3425,7 @@ mod tests {
         validate_secrets_for_config(
             &DevHome::at(workspace.path().join("dev-home")),
             &config_path,
-            workspace.path(),
-            None,
+            &VariableContext::with_default_folder(workspace.path(), None),
             compose,
             &registry_with(workspace, &fake),
         )
@@ -8740,12 +8737,80 @@ mod tests {
         crate::devcontainer::secrets::validate_secrets_at(
             dev_home,
             Some(path),
-            workspace.path(),
-            None,
+            &VariableContext::with_default_folder(workspace.path(), None),
             false,
             &registry,
         )
         .unwrap()
+    }
+
+    /// Expands one `${containerWorkspaceFolder}` secret reference through the `up` path and
+    /// the session path, returning (up, session).
+    async fn expand_reference_both_ways(
+        workspace: &TempDir,
+        config_json: &str,
+    ) -> (String, String) {
+        let ws = workspace.path();
+        let config_path = write_project_config(workspace, config_json);
+        write_secrets_json(
+            workspace,
+            r#"{"version":1,"secrets":{"TOKEN":{"provider":"fake","ref":"${containerWorkspaceFolder}/token","resolve":"exec"}}}"#,
+        );
+        let config: DevcontainerConfig = serde_json::from_str(config_json).unwrap();
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let fake = FakeProvider::answers_everything();
+        let registry = registry_with(workspace, &fake);
+
+        let validated = super::validate_workspace_secrets(
+            &config,
+            &config_path,
+            ws,
+            &registry,
+            None,
+            &dev_home,
+        )
+        .unwrap();
+        let at_up = validated.entries()[0].reference().to_string();
+        crate::commands::exec::session_secrets(
+            &UpFakeRuntime::ok(),
+            "container-id",
+            Some(&config_path),
+            Some(&config),
+            ws,
+            &registry,
+            &dev_home,
+        )
+        .await
+        .unwrap();
+        let at_session = fake.batches()[0][0].reference().to_string();
+        (at_up, at_session)
+    }
+
+    #[tokio::test]
+    async fn up_and_session_expand_secrets_identically() {
+        use crate::devcontainer::variables::default_container_workspace_folder;
+        type ExpectedReference = fn(&Path) -> String;
+        let cases: [(&str, ExpectedReference); 3] = [
+            (
+                r#"{"image":"ubuntu:24.04","workspaceFolder":"${localWorkspaceFolder}"}"#,
+                |ws| format!("{}/token", ws.display()),
+            ),
+            (r#"{"image":"ubuntu:24.04"}"#, |ws| {
+                format!("{}/token", default_container_workspace_folder(ws))
+            }),
+            (
+                r#"{"image":"ubuntu:24.04","remoteUser":"vscode","workspaceFolder":"${containerEnv:HOME}/src"}"#,
+                |_| "/home/vscode/src/token".to_string(),
+            ),
+        ];
+        for (config_json, expected) in cases {
+            let workspace = TempDir::new().unwrap();
+            let expected = expected(workspace.path());
+            let (at_up, at_session) = expand_reference_both_ways(&workspace, config_json).await;
+            assert_eq!(at_up, expected, "up, {config_json}");
+            assert_eq!(at_session, expected, "session, {config_json}");
+        }
     }
 
     #[tokio::test]

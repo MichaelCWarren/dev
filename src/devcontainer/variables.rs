@@ -41,6 +41,16 @@ impl<'a> VariableContext<'a> {
     }
 
     /// Expand every recognised `${...}` in `s`; unrecognised ones stay literal.
+    ///
+    /// Supported variables:
+    /// - `${localEnv:VAR}` — value of host env var, empty string if unset
+    /// - `${localEnv:VAR:default}` — value of host env var, `default` if unset
+    /// - `${containerEnv:VAR}` / `${remoteEnv:VAR}` — expanded using `remote_user`
+    /// - `${localWorkspaceFolder}` — workspace path on host
+    /// - `${localWorkspaceFolderBasename}` — basename of workspace path
+    /// - `${containerWorkspaceFolder}` — the container folder this context was built with
+    /// - `${containerWorkspaceFolderBasename}` — basename of the container workspace folder
+    /// - `${devcontainerId}` — stable per-workspace id (see [`crate::util::naming::devcontainer_id`])
     pub fn substitute(&self, s: &str) -> String {
         let mut result = String::with_capacity(s.len());
         let bytes = s.as_bytes();
@@ -64,30 +74,6 @@ impl<'a> VariableContext<'a> {
 
         result
     }
-}
-
-/// Expand devcontainer variables in a string.
-///
-/// Supported variables:
-/// - `${localEnv:VAR}` — value of host env var, empty string if unset
-/// - `${localEnv:VAR:default}` — value of host env var, `default` if unset
-/// - `${containerEnv:VAR}` / `${remoteEnv:VAR}` — expanded using `remote_user`
-/// - `${localWorkspaceFolder}` — workspace path on host
-/// - `${localWorkspaceFolderBasename}` — basename of workspace path
-/// - `${containerWorkspaceFolder}` — workspace path inside the container; here the
-///   default `/workspaces/<basename>`. A [`VariableContext`] built from a config
-///   supplies the effective `workspaceFolder` instead.
-/// - `${containerWorkspaceFolderBasename}` — basename of the container workspace folder
-/// - `${devcontainerId}` — stable per-workspace id (see [`crate::util::naming::devcontainer_id`])
-///
-/// `containerEnv` / `remoteEnv` variables that depend on the remote user (e.g.
-/// `HOME`) are expanded using `remote_user`.
-pub fn substitute_variables_with_user(
-    s: &str,
-    workspace: &Path,
-    remote_user: Option<&str>,
-) -> String {
-    VariableContext::with_default_folder(workspace, remote_user).substitute(s)
 }
 
 /// Derive the home directory for a given user name.
@@ -138,14 +124,14 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn sub(s: &str, workspace: &Path, remote_user: Option<&str>) -> String {
+        VariableContext::with_default_folder(workspace, remote_user).substitute(s)
+    }
+
     #[test]
     fn devcontainer_id_expands_to_a_stable_workspace_hash() {
         let workspace = PathBuf::from("/home/user/project");
-        let expanded = substitute_variables_with_user(
-            "dind-var-lib-docker-${devcontainerId}",
-            &workspace,
-            None,
-        );
+        let expanded = sub("dind-var-lib-docker-${devcontainerId}", &workspace, None);
 
         let id = expanded
             .strip_prefix("dind-var-lib-docker-")
@@ -158,16 +144,12 @@ mod tests {
 
         assert_eq!(
             expanded,
-            substitute_variables_with_user(
-                "dind-var-lib-docker-${devcontainerId}",
-                &workspace,
-                None
-            ),
+            sub("dind-var-lib-docker-${devcontainerId}", &workspace, None),
             "the id is stable across calls"
         );
         assert_ne!(
             expanded,
-            substitute_variables_with_user(
+            sub(
                 "dind-var-lib-docker-${devcontainerId}",
                 &PathBuf::from("/home/user/other"),
                 None
@@ -179,10 +161,7 @@ mod tests {
     #[test]
     fn test_no_variables() {
         let workspace = PathBuf::from("/home/user/project");
-        assert_eq!(
-            substitute_variables_with_user("hello world", &workspace, None),
-            "hello world"
-        );
+        assert_eq!(sub("hello world", &workspace, None), "hello world");
     }
 
     #[test]
@@ -191,7 +170,7 @@ mod tests {
         // SAFETY: test-only; tests run serially with --test-threads=1 or use unique var names.
         unsafe { std::env::set_var("DEV_TEST_VAR", "/tmp/test") };
         assert_eq!(
-            substitute_variables_with_user("${localEnv:DEV_TEST_VAR}/file", &workspace, None),
+            sub("${localEnv:DEV_TEST_VAR}/file", &workspace, None),
             "/tmp/test/file"
         );
         unsafe { std::env::remove_var("DEV_TEST_VAR") };
@@ -202,7 +181,7 @@ mod tests {
         let workspace = PathBuf::from("/home/user/project");
         unsafe { std::env::remove_var("DEV_TEST_NONEXISTENT") };
         assert_eq!(
-            substitute_variables_with_user(
+            sub(
                 "pre-${localEnv:DEV_TEST_NONEXISTENT}-post",
                 &workspace,
                 None
@@ -216,7 +195,7 @@ mod tests {
         let workspace = PathBuf::from("/home/user/project");
         unsafe { std::env::remove_var("DEV_TEST_NONEXISTENT2") };
         assert_eq!(
-            substitute_variables_with_user(
+            sub(
                 "${localEnv:DEV_TEST_NONEXISTENT2:fallback}",
                 &workspace,
                 None
@@ -230,7 +209,7 @@ mod tests {
         let workspace = PathBuf::from("/home/user/project");
         unsafe { std::env::set_var("DEV_TEST_VAR2", "actual") };
         assert_eq!(
-            substitute_variables_with_user("${localEnv:DEV_TEST_VAR2:fallback}", &workspace, None),
+            sub("${localEnv:DEV_TEST_VAR2:fallback}", &workspace, None),
             "actual"
         );
         unsafe { std::env::remove_var("DEV_TEST_VAR2") };
@@ -240,11 +219,7 @@ mod tests {
     fn test_container_env_home_with_user() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user(
-                "${containerEnv:HOME}/scripts",
-                &workspace,
-                Some("vscode")
-            ),
+            sub("${containerEnv:HOME}/scripts", &workspace, Some("vscode")),
             "/home/vscode/scripts"
         );
     }
@@ -253,11 +228,7 @@ mod tests {
     fn test_container_env_home_root() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user(
-                "${containerEnv:HOME}/scripts",
-                &workspace,
-                Some("root")
-            ),
+            sub("${containerEnv:HOME}/scripts", &workspace, Some("root")),
             "/root/scripts"
         );
     }
@@ -266,7 +237,7 @@ mod tests {
     fn test_container_env_unknown_left_as_is() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user("${containerEnv:PATH}", &workspace, None),
+            sub("${containerEnv:PATH}", &workspace, None),
             "${containerEnv:PATH}"
         );
     }
@@ -275,7 +246,7 @@ mod tests {
     fn test_remote_env_home() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user("${remoteEnv:HOME}/.config", &workspace, Some("dev")),
+            sub("${remoteEnv:HOME}/.config", &workspace, Some("dev")),
             "/home/dev/.config"
         );
     }
@@ -284,7 +255,7 @@ mod tests {
     fn test_local_workspace_folder() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user("${localWorkspaceFolder}/sub", &workspace, None),
+            sub("${localWorkspaceFolder}/sub", &workspace, None),
             "/home/user/project/sub"
         );
     }
@@ -293,7 +264,7 @@ mod tests {
     fn test_local_workspace_folder_basename() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user(
+            sub(
                 "/workspaces/${localWorkspaceFolderBasename}",
                 &workspace,
                 None
@@ -307,7 +278,7 @@ mod tests {
         let workspace = PathBuf::from("/home/user/project");
         unsafe { std::env::set_var("DEV_TEST_MULTI", "value") };
         assert_eq!(
-            substitute_variables_with_user(
+            sub(
                 "source=${localEnv:DEV_TEST_MULTI},target=/workspaces/${localWorkspaceFolderBasename}",
                 &workspace,
                 None
@@ -321,7 +292,7 @@ mod tests {
     fn test_container_workspace_folder() {
         let workspace = PathBuf::from("/home/user/project");
         assert_eq!(
-            substitute_variables_with_user("${containerWorkspaceFolder}/src", &workspace, None),
+            sub("${containerWorkspaceFolder}/src", &workspace, None),
             "/workspaces/project/src"
         );
     }
@@ -342,7 +313,7 @@ mod tests {
         let ctx = VariableContext::new(&workspace, None, "/srv/app/api".to_string());
         assert_eq!(ctx.substitute("${containerWorkspaceFolderBasename}"), "api");
         assert_eq!(
-            substitute_variables_with_user("${containerWorkspaceFolderBasename}", &workspace, None),
+            sub("${containerWorkspaceFolderBasename}", &workspace, None),
             "project"
         );
     }
@@ -353,10 +324,7 @@ mod tests {
         unsafe { std::env::set_var("DEV_TEST_HOME", "/home/user") };
         let input = "source=${localEnv:DEV_TEST_HOME}/.config/omp/theme.json,target=/home/vscode/.config/omp/theme.json,type=bind";
         let expected = "source=/home/user/.config/omp/theme.json,target=/home/vscode/.config/omp/theme.json,type=bind";
-        assert_eq!(
-            substitute_variables_with_user(input, &workspace, None),
-            expected
-        );
+        assert_eq!(sub(input, &workspace, None), expected);
         unsafe { std::env::remove_var("DEV_TEST_HOME") };
     }
 }
