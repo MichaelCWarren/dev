@@ -73,6 +73,9 @@ pub(crate) struct ExecScript {
     /// One more stdout frame, written only after an inspect has answered
     /// `Running:false`.
     pub tail_after_stopped: Option<Vec<u8>>,
+    /// Keep the process running for good after the frames: inspect answers
+    /// `Running:true` and the stream stays open.
+    pub never_exits: bool,
     pub exit_code: i32,
     /// Answer to `GET /containers/<id>/json`.
     pub container_body: String,
@@ -218,6 +221,9 @@ async fn run_script(mut stream: UnixStream, script: &ExecScript, state: &Arc<Mut
     let mut frames = frame(1, &script.stdout);
     frames.extend(frame(2, &script.stderr));
     stream.write_all(&frames).await.unwrap();
+    if script.never_exits {
+        std::future::pending::<()>().await;
+    }
     state.lock().unwrap().finished = true;
     if let Some(tail) = &script.tail_after_stopped {
         while !state.lock().unwrap().stopped_answered {
@@ -247,13 +253,41 @@ pub(crate) async fn read_captured(mut reader: tokio::io::DuplexStream) -> Vec<u8
     out
 }
 
+/// A writer whose every write fails with the given kind, as a host stdout on
+/// a full disk (`StorageFull`) or with its reader gone (`BrokenPipe`) does.
+pub(crate) struct FailingWrites(pub std::io::ErrorKind);
+
+impl tokio::io::AsyncWrite for FailingWrites {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(self.0.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Run one piped exec against captured stdout and stderr, failing the test
 /// instead of hanging if it outlasts `budget`. The reads are bounded too: a
 /// relay leaked past the exec keeps its stream open forever. Returns what
 /// `exec` resolved to and everything written to each stream.
 pub(crate) async fn run_captured_piped<F>(
     budget: Duration,
-    stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    stdin: Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     exec: impl FnOnce(crate::runtime::PipedStdio) -> F,
 ) -> (F::Output, Vec<u8>, Vec<u8>)
 where
@@ -265,6 +299,7 @@ where
         stdin,
         stdout,
         stderr,
+        kill_on_output_failure: false,
     };
     let result = tokio::time::timeout(budget, exec(stdio))
         .await

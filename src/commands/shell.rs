@@ -135,7 +135,7 @@ async fn start_agent_relay(
 
 /// Where the shell starts: `workspaceFolder` resolved the same way `dev up`
 /// resolves it, so a session lands where the lifecycle hooks ran.
-fn resolve_workdir(
+pub(crate) fn resolve_workdir(
     config: Option<&DevcontainerConfig>,
     workspace: &Path,
     user: Option<&str>,
@@ -273,11 +273,7 @@ fn pill_value(name: &str, runtime_name: &str, shells: usize) -> String {
 /// is the moment the user is about to look at the container anyway, and an
 /// orphaned `claude` burns a core until something ends it.
 async fn sweep_orphans(runtime: &dyn ContainerRuntime, container_id: &str, user: Option<&str>) {
-    match session::sweep(runtime, container_id, user).await {
-        Ok(0) => {}
-        Ok(reaped) => eprintln!("dev: reaped {reaped} orphaned container session(s)"),
-        Err(e) => eprintln!("Warning: could not check for orphaned sessions: {e}"),
-    }
+    session::report_sweep(session::sweep(runtime, container_id, user).await);
 }
 
 /// This workspace's running container, or the advice to start one.

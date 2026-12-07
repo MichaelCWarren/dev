@@ -13,7 +13,6 @@ use serde_json::Value;
 
 use crate::cmux::agent as cmux_agent;
 use crate::commands::exec::{ExitSignals, SignalSource};
-use crate::commands::ssh_proxy::RELEASE_BUDGET;
 use crate::commands::up;
 use crate::devcontainer::DevcontainerConfig;
 use crate::devcontainer::secrets::SecretValue;
@@ -23,6 +22,7 @@ use crate::runtime::{
     BoxFut, ContainerInfo, ContainerRuntime, ContainerState, ExecResult, HostAccess,
     resolve_remote_user,
 };
+use crate::session::RELEASE_BUDGET;
 use crate::ssh_agent;
 use crate::ssh_server::{SSHD_PATH, WorkspaceRecord, registered_alias_in};
 use crate::util::naming::workspace_hash;

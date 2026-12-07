@@ -384,6 +384,26 @@ pub trait ContainerRuntime: Send + Sync {
         env: &[(String, SecretValue)],
     ) -> BoxFut<'_, i32>;
 
+    /// [`Self::exec_interactive`] with keystrokes forwarded untouched: no
+    /// Shift+Enter rewrite and no paste bridge.
+    ///
+    /// The default declines, so a runtime without a raw path stays honest.
+    fn exec_interactive_raw(
+        &self,
+        _id: &str,
+        _cmd: &[String],
+        _user: Option<&str>,
+        _workdir: Option<&str>,
+        _env: &[(String, SecretValue)],
+    ) -> BoxFut<'_, i32> {
+        let name = self.runtime_name();
+        Box::pin(async move {
+            Err(DevError::Runtime(format!(
+                "a raw terminal exec is not supported by the {name} runtime"
+            )))
+        })
+    }
+
     /// Write `bytes` to `target` inside the container, creating its parent
     /// directory. The file lands non-executable; a caller that needs it to run
     /// follows with a `chmod`.
@@ -429,7 +449,8 @@ pub trait ContainerRuntime: Send + Sync {
     /// process's stdin EOF without ending the call. The future resolves with
     /// the exit code once the process has exited and its output has been
     /// relayed, and it does not wait for the caller's stdin to reach EOF.
-    /// Nothing is printed to the host's stdout.
+    /// Nothing is printed to the host's stdout. `workdir` means what it means
+    /// on `exec`.
     ///
     /// The default declines, so runtimes without a raw exec stay honest.
     fn exec_piped(
@@ -437,6 +458,7 @@ pub trait ContainerRuntime: Send + Sync {
         _id: &str,
         _cmd: &[String],
         _user: Option<&str>,
+        _workdir: Option<&str>,
         _env: &[(String, SecretValue)],
         _stdio: PipedStdio,
     ) -> BoxFut<'_, i32> {

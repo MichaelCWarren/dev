@@ -114,8 +114,21 @@ async fn run() -> anyhow::Result<()> {
         Command::Down { remove } => {
             commands::down::run(&workspace, runtime_override, remove).await?;
         }
-        Command::Exec { user, cmd } => {
-            commands::exec::run(&workspace, runtime_override, user.as_deref(), &cmd).await?;
+        Command::Exec {
+            user,
+            interactive,
+            tty,
+            cmd,
+        } => {
+            let options = commands::exec::ExecOptions {
+                user: user.as_deref(),
+                interactive,
+                tty,
+            };
+            let status = commands::exec::run(&workspace, runtime_override, options, &cmd).await;
+            if status != 0 {
+                std::process::exit(status);
+            }
         }
         Command::Forward {
             port,

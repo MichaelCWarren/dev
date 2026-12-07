@@ -1,6 +1,7 @@
 //! The relay loop that sits between the user's terminal and a container session on
-//! every runtime. It rewrites keystrokes and pasted host file paths on the way in and
-//! pumps container output back out; every runtime plugs its own session into it.
+//! every runtime. It can rewrite keystrokes and pasted host file paths on the way in
+//! (`KeyHandling`) and pumps container output back out; every runtime plugs its own
+//! session into it.
 
 use std::future::Future;
 use std::io;
@@ -15,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::error::DevError;
 use crate::runtime::paste_bridge::PasteBridge;
+use crate::runtime::piped::write_host_stdout;
 use crate::runtime::terminal_input::{Input, PasteFilter, translate_shift_enter};
 use crate::runtime::{BoxFut, terminal_size};
 
@@ -425,6 +427,19 @@ pub enum RelayEnd {
 /// perceptibly delayed.
 const ESCAPE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(40);
 
+/// How much container output one read takes: 64 KiB, so a full-screen redraw
+/// is one write-and-flush pair, not sixteen.
+const OUTPUT_CHUNK: usize = 64 * 1024;
+
+/// What the relay does to keystrokes on the way into the container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyHandling {
+    /// `dev shell`'s Shift+Enter rewrite and paste bridge.
+    Rewrite,
+    /// Every byte is forwarded as read.
+    Raw,
+}
+
 /// Runs the relay loop until stdin or the container output closes, or a write fails.
 ///
 /// `input` is dropped with the returned future: on the `StdinClosed` path that drop is
@@ -432,58 +447,41 @@ const ESCAPE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// handle to it open past this call.
 pub async fn relay_terminal<W, In, Out>(
     host: &mut HostTerminal<'_, W>,
-    mut input: In,
+    input: In,
     mut output: Out,
     peer: &dyn SessionPeer,
+    keys: KeyHandling,
 ) -> Result<RelayEnd, DevError>
 where
     W: AsyncWrite + Unpin,
     In: AsyncWrite + Unpin,
     Out: AsyncRead + Unpin,
 {
-    if let Some((cols, rows)) = (host.size)() {
-        peer.resize(cols, rows).await;
-    }
+    resize_to_host(host, peer).await;
 
-    let mut paste_filter = PasteFilter::default();
+    let mut key_relay = KeyRelay::new(input, keys);
     let mut winch_open = true;
-    // 64 KiB so a full-screen redraw is one write-and-flush pair, not sixteen.
-    let mut buf = [0u8; 64 * 1024];
-    // Disarmed until a chunk leaves the filter holding a marker prefix; the
-    // `if` guard on its select! arm means an elapsed-but-unarmed timer is
-    // never polled, so starting it already "expired" is harmless.
-    let escape_timeout = tokio::time::sleep(ESCAPE_HOLD_TIMEOUT);
-    tokio::pin!(escape_timeout);
+    let mut buf = [0u8; OUTPUT_CHUNK];
     loop {
         tokio::select! {
             biased;
 
             signal = host.winch.recv(), if winch_open => {
-                if signal.is_none() {
-                    winch_open = false;
-                    continue;
-                }
-                if let Some((cols, rows)) = (host.size)() {
-                    peer.resize(cols, rows).await;
+                winch_open = signal.is_some();
+                if winch_open {
+                    resize_to_host(host, peer).await;
                 }
             }
 
             chunk = host.keys.recv() => {
-                match chunk {
-                    None => return Ok(RelayEnd::StdinClosed),
-                    Some(data) => {
-                        forward_keys(&mut paste_filter, &data, &mut input, peer).await?;
-                        if paste_filter.holding_marker_prefix() {
-                            escape_timeout
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + ESCAPE_HOLD_TIMEOUT);
-                        }
-                    }
-                }
+                let Some(data) = chunk else {
+                    return Ok(RelayEnd::StdinClosed);
+                };
+                key_relay.forward(&data, peer).await?;
             }
 
-            () = &mut escape_timeout, if paste_filter.holding_marker_prefix() => {
-                flush_held_prefix(&mut paste_filter, &mut input).await?;
+            () = key_relay.escape_timeout.as_mut(), if key_relay.holding_marker_prefix() => {
+                key_relay.release_held_prefix().await?;
             }
 
             read = output.read(&mut buf) => {
@@ -491,10 +489,80 @@ where
                 if n == 0 {
                     return Ok(RelayEnd::OutputClosed);
                 }
-                host.stdout.write_all(&buf[..n]).await.map_err(DevError::Io)?;
-                host.stdout.flush().await.map_err(DevError::Io)?;
+                write_host_stdout(&mut host.stdout, &buf[..n]).await?;
             }
         }
+    }
+}
+
+/// The keyboard side of the relay: where keys go, how they are handled, and a
+/// possible bracketed-paste marker held until more bytes or a timeout decide it.
+struct KeyRelay<In> {
+    input: In,
+    keys: KeyHandling,
+    paste_filter: PasteFilter,
+    escape_timeout: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<In: AsyncWrite + Unpin> KeyRelay<In> {
+    fn new(input: In, keys: KeyHandling) -> Self {
+        Self {
+            input,
+            keys,
+            paste_filter: PasteFilter::default(),
+            // Disarmed until a chunk leaves the filter holding a marker prefix;
+            // the `if` guard on its select! arm means an elapsed-but-unarmed
+            // timer is never polled, so starting it already "expired" is harmless.
+            escape_timeout: Box::pin(tokio::time::sleep(ESCAPE_HOLD_TIMEOUT)),
+        }
+    }
+
+    fn holding_marker_prefix(&self) -> bool {
+        self.paste_filter.holding_marker_prefix()
+    }
+
+    /// Forwards one chunk, arming the escape hold when it ends on what may be
+    /// the start of a marker.
+    async fn forward(&mut self, data: &[u8], peer: &dyn SessionPeer) -> Result<(), DevError> {
+        forward_chunk(
+            self.keys,
+            &mut self.paste_filter,
+            data,
+            &mut self.input,
+            peer,
+        )
+        .await?;
+        if self.holding_marker_prefix() {
+            let deadline = tokio::time::Instant::now() + ESCAPE_HOLD_TIMEOUT;
+            self.escape_timeout.as_mut().reset(deadline);
+        }
+        Ok(())
+    }
+
+    async fn release_held_prefix(&mut self) -> Result<(), DevError> {
+        flush_held_prefix(&mut self.paste_filter, &mut self.input).await
+    }
+}
+
+/// Tells the container's side the host terminal's size, when it has one.
+async fn resize_to_host<W>(host: &HostTerminal<'_, W>, peer: &dyn SessionPeer) {
+    if let Some((cols, rows)) = (host.size)() {
+        peer.resize(cols, rows).await;
+    }
+}
+
+/// Forwards one chunk of stdin according to `keys`. Under `Raw` the filter is never
+/// fed, so nothing is held and no timer is armed.
+async fn forward_chunk<In: AsyncWrite + Unpin>(
+    keys: KeyHandling,
+    paste_filter: &mut PasteFilter,
+    data: &[u8],
+    input: &mut In,
+    peer: &dyn SessionPeer,
+) -> Result<(), DevError> {
+    match keys {
+        KeyHandling::Rewrite => forward_keys(paste_filter, data, input, peer).await,
+        KeyHandling::Raw => input.write_all(data).await.map_err(DevError::Io),
     }
 }
 
@@ -572,14 +640,37 @@ mod tests {
         keys: &mut mpsc::Receiver<Vec<u8>>,
         size: fn() -> Option<(u16, u16)>,
     ) -> HostTerminal<'_, Vec<u8>> {
+        host_writing_to(keys, size, Vec::new())
+    }
+
+    fn host_writing_to<W>(
+        keys: &mut mpsc::Receiver<Vec<u8>>,
+        size: fn() -> Option<(u16, u16)>,
+        stdout: W,
+    ) -> HostTerminal<'_, W> {
         let winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
             .expect("SIGWINCH registration must succeed in a test binary");
         HostTerminal {
             keys,
-            stdout: Vec::new(),
+            stdout,
             winch,
             size,
         }
+    }
+
+    /// `dev shell`'s relay, which rewrites keystrokes on the way in.
+    async fn relay_rewriting<W, In, Out>(
+        host: &mut HostTerminal<'_, W>,
+        input: In,
+        output: Out,
+        peer: &dyn SessionPeer,
+    ) -> Result<RelayEnd, DevError>
+    where
+        W: AsyncWrite + Unpin,
+        In: AsyncWrite + Unpin,
+        Out: AsyncRead + Unpin,
+    {
+        relay_terminal(host, input, output, peer, KeyHandling::Rewrite).await
     }
 
     fn framed_paste(body: &[u8]) -> Vec<u8> {
@@ -602,7 +693,7 @@ mod tests {
         tx.send(b"ls\x1b[13;2u".to_vec()).await.unwrap();
         drop(tx);
 
-        let end = bounded(relay_terminal(&mut host, input, output_far, &peer))
+        let end = bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
         assert_eq!(
@@ -637,7 +728,7 @@ mod tests {
 
         tx.send(b"\x1b".to_vec()).await.unwrap();
 
-        let relay = relay_terminal(&mut host, input, output_far, &peer);
+        let relay = relay_rewriting(&mut host, input, output_far, &peer);
         tokio::pin!(relay);
 
         let mut buf = [0u8; 8];
@@ -688,7 +779,7 @@ mod tests {
 
         let (end, ()) = bounded(async {
             tokio::join!(
-                relay_terminal(&mut host, input, output_far, &peer),
+                relay_rewriting(&mut host, input, output_far, &peer),
                 drip_the_rest(tx, body[10..].to_vec()),
             )
         })
@@ -726,7 +817,7 @@ mod tests {
             .unwrap();
         drop(tx);
 
-        let end = bounded(relay_terminal(&mut host, input, output_far, &peer))
+        let end = bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
         assert_eq!(end, RelayEnd::StdinClosed);
@@ -763,7 +854,7 @@ mod tests {
         tx.send(framed_paste(body)).await.unwrap();
         drop(tx);
 
-        bounded(relay_terminal(&mut host, input, output_far, &peer))
+        bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
 
@@ -802,7 +893,7 @@ mod tests {
         tx.send(b"ok".to_vec()).await.unwrap();
         drop(tx);
 
-        let end = bounded(relay_terminal(&mut host, input, output_far, &peer))
+        let end = bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("a failed copy must not end the relay in error");
         assert_eq!(
@@ -846,7 +937,7 @@ mod tests {
 
         let end = tokio::time::timeout(
             Duration::from_secs(60),
-            relay_terminal(&mut host, input, output_far, &peer),
+            relay_rewriting(&mut host, input, output_far, &peer),
         )
         .await
         .expect("translate_paste must bound copy_in with COPY_TIMEOUT instead of hanging")
@@ -877,7 +968,7 @@ mod tests {
         output_near.write_all(b"hello\r\n").await.unwrap();
         drop(output_near);
 
-        let end = bounded(relay_terminal(&mut host, input, output_far, &peer))
+        let end = bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
         assert_eq!(
@@ -903,7 +994,7 @@ mod tests {
 
         drop(tx);
 
-        bounded(relay_terminal(&mut host, input, output_far, &peer))
+        bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
 
@@ -929,7 +1020,7 @@ mod tests {
 
         drop(tx);
 
-        bounded(relay_terminal(&mut host, input, output_far, &peer))
+        bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
 
@@ -938,6 +1029,169 @@ mod tests {
             Some(&(80, 24)),
             "the initial terminal size must be sent before the loop starts"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_keys_pass_through_untouched() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host = test_host(&mut rx, || None);
+        let (input, mut input_far) = tokio::io::duplex(4096);
+        let (_output_near, output_far) = tokio::io::duplex(4096);
+        let peer = RecordingPeer::accepting();
+
+        tx.send(b"ls\x1b[13;2u".to_vec()).await.unwrap();
+        tx.send(b"\x1b[27;2;13~".to_vec()).await.unwrap();
+        drop(tx);
+
+        let end = bounded(relay_terminal(
+            &mut host,
+            input,
+            output_far,
+            &peer,
+            KeyHandling::Raw,
+        ))
+        .await
+        .expect("relay must not error");
+        assert_eq!(end, RelayEnd::StdinClosed);
+
+        let mut got = Vec::new();
+        bounded(input_far.read_to_end(&mut got))
+            .await
+            .expect("the far end of input must see what the relay forwarded");
+        assert_eq!(got, b"ls\x1b[13;2u\x1b[27;2;13~");
+    }
+
+    #[tokio::test]
+    async fn a_raw_paste_naming_a_file_here_is_neither_copied_nor_rewritten() {
+        let dir = TempDir::new().unwrap();
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"PNG!").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host = test_host(&mut rx, || None);
+        let (input, mut input_far) = tokio::io::duplex(4096);
+        let (_output_near, output_far) = tokio::io::duplex(4096);
+        let peer = RecordingPeer::accepting();
+
+        let paste = framed_paste(png.to_str().unwrap().as_bytes());
+        tx.send(paste.clone()).await.unwrap();
+        drop(tx);
+
+        let end = bounded(relay_terminal(
+            &mut host,
+            input,
+            output_far,
+            &peer,
+            KeyHandling::Raw,
+        ))
+        .await
+        .expect("relay must not error");
+        assert_eq!(end, RelayEnd::StdinClosed);
+
+        assert!(peer.copies.lock().unwrap().is_empty());
+        let mut got = Vec::new();
+        bounded(input_far.read_to_end(&mut got))
+            .await
+            .expect("the far end of input must see the paste");
+        assert_eq!(got, paste);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_raw_lone_escape_is_forwarded_without_the_hold() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host = test_host(&mut rx, || None);
+        let (input, mut input_far) = tokio::io::duplex(4096);
+        let (_output_near, output_far) = tokio::io::duplex(4096);
+        let peer = RecordingPeer::accepting();
+
+        let started = tokio::time::Instant::now();
+        tx.send(b"\x1b".to_vec()).await.unwrap();
+
+        let relay = relay_terminal(&mut host, input, output_far, &peer, KeyHandling::Raw);
+        tokio::pin!(relay);
+
+        let mut buf = [0u8; 8];
+        let n = tokio::select! {
+            biased;
+            _ = &mut relay => panic!("the relay must not end while the sender is open"),
+            read = input_far.read(&mut buf) => read.expect("read must succeed"),
+        };
+        assert_eq!(&buf[..n], b"\x1b");
+        assert!(
+            started.elapsed() < ESCAPE_HOLD_TIMEOUT,
+            "a raw escape must not wait out the hold timeout"
+        );
+        drop(tx);
+    }
+
+    /// `dev exec -it -- yes | head -1`: the host's stdout reader is gone, which
+    /// the relay reports as that and nothing else.
+    #[tokio::test]
+    async fn a_host_stdout_whose_reader_went_away_is_reported_as_closed() {
+        let (_tx, mut rx) = mpsc::channel(8);
+        let (stdout, stdout_reader) = tokio::io::duplex(64);
+        drop(stdout_reader);
+        let mut host = host_writing_to(&mut rx, || None, stdout);
+        let (input, _input_far) = tokio::io::duplex(4096);
+        let (mut output_near, output_far) = tokio::io::duplex(4096);
+        output_near.write_all(b"y\n").await.unwrap();
+        let peer = RecordingPeer::accepting();
+
+        let end = bounded(relay_terminal(
+            &mut host,
+            input,
+            output_far,
+            &peer,
+            KeyHandling::Raw,
+        ))
+        .await;
+
+        assert!(matches!(end, Err(DevError::HostOutputClosed(_))), "{end:?}");
+    }
+
+    /// The container's input going away breaks a key write with the same I/O
+    /// kind a closed host stdout has, and must not be mistaken for one.
+    #[tokio::test]
+    async fn a_key_write_the_container_refuses_is_not_a_closed_host_output() {
+        for keys in [KeyHandling::Raw, KeyHandling::Rewrite] {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut host = test_host(&mut rx, || None);
+            let (input, input_far) = tokio::io::duplex(4096);
+            drop(input_far);
+            let (_output_near, output_far) = tokio::io::duplex(4096);
+            let peer = RecordingPeer::accepting();
+            tx.send(b"ls\r".to_vec()).await.unwrap();
+
+            let end = bounded(relay_terminal(&mut host, input, output_far, &peer, keys)).await;
+
+            assert!(
+                matches!(&end, Err(DevError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe),
+                "{keys:?}: {end:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_mode_still_sends_the_initial_size() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host = test_host(&mut rx, || Some((80, 24)));
+        let (input, _input_far) = tokio::io::duplex(4096);
+        let (_output_near, output_far) = tokio::io::duplex(4096);
+        let peer = RecordingPeer::accepting();
+
+        drop(tx);
+
+        bounded(relay_terminal(
+            &mut host,
+            input,
+            output_far,
+            &peer,
+            KeyHandling::Raw,
+        ))
+        .await
+        .expect("relay must not error");
+
+        assert_eq!(peer.resizes.lock().unwrap().first(), Some(&(80, 24)));
     }
 
     /// Companion to the initial-resize test: a host with no terminal sends no
@@ -952,7 +1206,7 @@ mod tests {
 
         drop(tx);
 
-        bounded(relay_terminal(&mut host, input, output_far, &peer))
+        bounded(relay_rewriting(&mut host, input, output_far, &peer))
             .await
             .expect("relay must not error");
 
@@ -995,7 +1249,7 @@ mod tests {
 
         let (end, ()) = bounded(async {
             tokio::join!(
-                relay_terminal(&mut host, input, output_far, &peer),
+                relay_rewriting(&mut host, input, output_far, &peer),
                 wait_for_resizes_then_close(&peer, tx, 2, Duration::from_secs(4)),
             )
         })
@@ -1028,7 +1282,7 @@ mod tests {
         let (_output_near, output_far) = tokio::io::duplex(4096);
         let peer = RecordingPeer::accepting();
 
-        let fut = relay_terminal(&mut host, input, output_far, &peer);
+        let fut = relay_terminal(&mut host, input, output_far, &peer, KeyHandling::Rewrite);
         assert_send(&fut);
         drop(fut);
     }

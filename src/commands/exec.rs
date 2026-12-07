@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::commands::shell::resolve_workdir;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::up_store::read_up_store;
@@ -9,64 +10,154 @@ use crate::devcontainer::secrets::{
 };
 use crate::error::DevError;
 use crate::runtime::{
-    ContainerRuntime, ExecResult, detect_runtime, find_running_container, resolve_remote_user,
+    ContainerInfo, ContainerRuntime, ExecResult, PipedStdio, detect_runtime,
+    find_running_container, resolve_remote_user,
 };
 use crate::session::{self, SessionKind};
 use crate::util::naming::workspace_hash;
 use crate::util::paths::DevHome;
-use crate::util::workspace_folder_name;
+
+/// What `dev exec` was asked to do beyond the command itself.
+#[derive(Clone, Copy)]
+pub struct ExecOptions<'a> {
+    pub user: Option<&'a str>,
+    pub interactive: bool,
+    pub tty: bool,
+}
+
+/// The calling process's end of a `dev exec`.
+pub(crate) struct CallerIo {
+    stdio: PipedStdio,
+    /// Whether stdin is a terminal `-t` can hand over to the command.
+    stdin_is_terminal: bool,
+}
+
+impl CallerIo {
+    fn process() -> Self {
+        Self {
+            stdio: PipedStdio::process(),
+            stdin_is_terminal: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        }
+    }
+}
+
+/// The status `dev exec` exits with when `dev` itself fails, following
+/// `docker exec`, so it can be told apart from the command's own status.
+const DEV_FAILURE_STATUS: i32 = 125;
 
 pub async fn run(
     workspace: &Path,
     runtime_override: Option<&str>,
-    user: Option<&str>,
+    options: ExecOptions<'_>,
     cmd: &[String],
-) -> anyhow::Result<()> {
-    let runtime = detect_runtime(runtime_override).await?;
-    let registry = ProviderRegistry::with_builtins(workspace);
-    run_with_runtime(
-        workspace,
-        runtime.as_ref(),
-        user,
-        cmd,
-        &registry,
-        &DevHome::current(),
-    )
-    .await
+) -> i32 {
+    let result = async {
+        let runtime = detect_runtime(runtime_override).await?;
+        let registry = ProviderRegistry::with_builtins(workspace);
+        run_with_runtime(
+            workspace,
+            runtime.as_ref(),
+            options,
+            cmd,
+            &registry,
+            &DevHome::current(),
+            CallerIo::process(),
+        )
+        .await
+    }
+    .await;
+    exit_status(result)
+}
+
+/// A TTY needs stdin forwarded and a terminal to take it from. Checked before
+/// anything runs so a refused request leaves no session behind.
+fn check_tty_request(options: &ExecOptions<'_>, stdin_is_terminal: bool) -> anyhow::Result<()> {
+    if options.tty && !options.interactive {
+        anyhow::bail!("`-t` requires `-i`: use `dev exec -it -- <cmd>`");
+    }
+    if options.tty && !stdin_is_terminal {
+        anyhow::bail!("the input device is not a TTY");
+    }
+    Ok(())
+}
+
+fn exit_status(result: anyhow::Result<i32>) -> i32 {
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            DEV_FAILURE_STATUS
+        }
+    }
 }
 
 pub(crate) async fn run_with_runtime(
     workspace: &Path,
     runtime: &dyn crate::runtime::ContainerRuntime,
-    user: Option<&str>,
+    options: ExecOptions<'_>,
     cmd: &[String],
     registry: &ProviderRegistry,
     dev_home: &DevHome,
-) -> anyhow::Result<()> {
+    caller: CallerIo,
+) -> anyhow::Result<i32> {
+    check_tty_request(&options, caller.stdin_is_terminal)?;
     let container = find_running_container(runtime, workspace)
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!("No running container found for this workspace. Run `dev up` first.")
         })?;
 
-    // Use explicit --user flag, falling back to remoteUser from config or image metadata
+    let setup = prepare_session(
+        runtime,
+        &container,
+        options.user,
+        workspace,
+        registry,
+        dev_home,
+    )
+    .await?;
+    let user = setup.user.as_deref();
+
+    let probe = sweep_and_probe_shell(runtime, &container.id, user).await;
+    let io = ExecIo::chosen(&options, caller.stdio);
+
+    let host = session::host_identity().await;
+    let target = ExecTarget {
+        runtime,
+        container_id: &container.id,
+        user,
+        workdir: &setup.workdir,
+        host: &host,
+        secrets: &setup.secrets,
+    };
+    let signals = ExitSignals::watch()?;
+    match attend_command(&target, cmd, probe, io, signals).await? {
+        Outcome::Finished(code) => Ok(code),
+        // Nothing of the command's own to report, only the signal this process took.
+        Outcome::Signalled(signal) => Ok(128 + signal),
+        Outcome::OutputClosed => Ok(128 + libc::SIGPIPE),
+    }
+}
+
+/// Who a `dev exec` runs as, where, and with which secrets.
+struct SessionSetup {
+    user: Option<String>,
+    workdir: String,
+    secrets: Vec<(String, SecretValue)>,
+}
+
+async fn prepare_session(
+    runtime: &dyn ContainerRuntime,
+    container: &ContainerInfo,
+    explicit_user: Option<&str>,
+    workspace: &Path,
+    registry: &ProviderRegistry,
+    dev_home: &DevHome,
+) -> anyhow::Result<SessionSetup> {
     let (config_path, config) =
         load_workspace_config_or_warn(dev_home, workspace, runtime.runtime_name()).unzip();
-
-    let resolved_user = if user.is_some() {
-        user.map(|u| u.to_string())
-    } else {
-        let config_user = config
-            .as_ref()
-            .and_then(|config| config.remote_user.clone());
-        resolve_remote_user(runtime, &container.image, config_user.as_deref()).await?
-    };
-    let effective_user = resolved_user.as_deref();
-
-    let workdir = match config.as_ref() {
-        Some(config) => config.workspace_folder_path(workspace, effective_user)?,
-        None => format!("/workspaces/{}", workspace_folder_name(workspace)),
-    };
+    let user = resolve_user(runtime, &container.image, explicit_user, config.as_ref()).await?;
+    let workdir = resolve_workdir(config.as_ref(), workspace, user.as_deref())?;
 
     // Before the sweep, so a bad reference leaves the container exactly as it
     // was found, and after the container lookup, so a workspace with nothing
@@ -81,47 +172,59 @@ pub(crate) async fn run_with_runtime(
         dev_home,
     )
     .await?;
+    Ok(SessionSetup {
+        user,
+        workdir,
+        secrets,
+    })
+}
 
-    // Collected here as well as in `dev shell`, so a container is tidied by
-    // whichever command reaches it first. The cost is one round trip when
-    // there is nothing to collect.
-    match session::sweep(runtime, &container.id, effective_user).await {
-        Ok(0) => {}
-        Ok(reaped) => eprintln!("dev: reaped {reaped} orphaned container session(s)"),
-        Err(e) => eprintln!("Warning: could not check for orphaned sessions: {e}"),
+/// An explicit `--user` wins, then `remoteUser` from config or image metadata.
+async fn resolve_user(
+    runtime: &dyn ContainerRuntime,
+    image: &str,
+    explicit_user: Option<&str>,
+    config: Option<&DevcontainerConfig>,
+) -> Result<Option<String>, DevError> {
+    match explicit_user {
+        Some(user) => Ok(Some(user.to_string())),
+        None => {
+            let config_user = config.and_then(|config| config.remote_user.as_deref());
+            resolve_remote_user(runtime, image, config_user).await
+        }
     }
+}
 
-    let host = session::host_identity().await;
-    let outcome = attend_command(
-        runtime,
-        &container.id,
-        cmd,
-        effective_user,
-        &workdir,
-        &host,
-        &secrets,
-    )
-    .await?;
+/// Whether the container has a `/bin/sh` to record a session with.
+#[derive(Clone, Copy)]
+enum ShellProbe {
+    Present,
+    Missing,
+}
 
-    let result = match outcome {
-        Outcome::Finished(result) => result,
-        // Nothing ran to completion, so there is no output and no status of the
-        // command's own to report — only the signal this process took.
-        Outcome::Signalled(signal) => std::process::exit(128 + signal),
+/// Collect orphaned sessions, and learn from the same exec whether the image
+/// has a shell.
+///
+/// Done here as well as in `dev shell`, so a container is tidied by whichever
+/// command reaches it first. The cost is one round trip when there is nothing
+/// to collect. The sweep is a `/bin/sh` exec, so its reply answers the shell
+/// question without a further exec.
+async fn sweep_and_probe_shell(
+    runtime: &dyn ContainerRuntime,
+    container_id: &str,
+    user: Option<&str>,
+) -> ShellProbe {
+    let reaped = match session::read_marker_reply(runtime, container_id, user).await {
+        Err(e) if runtime.exec_reports_missing_command(&e) => return ShellProbe::Missing,
+        Ok(reply) if reports_missing_shell(&reply) => return ShellProbe::Missing,
+        Err(e) => Err(e),
+        Ok(reply) => {
+            let markers = session::parse_markers(&reply.stdout);
+            session::reap_orphans(runtime, container_id, user, markers).await
+        }
     };
-
-    if !result.stdout.is_empty() {
-        print!("{}", result.stdout);
-    }
-    if !result.stderr.is_empty() {
-        eprint!("{}", result.stderr);
-    }
-
-    if result.exit_code != 0 {
-        std::process::exit(result.exit_code);
-    }
-
-    Ok(())
+    session::report_sweep(reaped);
+    ShellProbe::Present
 }
 
 /// The secrets one exec, shell or ssh session carries, by when they resolve.
@@ -222,12 +325,61 @@ async fn resolve_exec_values(
     registry.resolve_all(&entries).await
 }
 
-/// How a `dev exec` ended.
+/// How a `dev exec` ended, short of `dev` failing; see [`attend_command`].
+#[derive(Debug, PartialEq)]
 enum Outcome {
     /// The command ran and reported a status of its own.
-    Finished(ExecResult),
+    Finished(i32),
     /// This process was told to go away first, carrying the signal.
     Signalled(i32),
+    /// Whatever reads this process's stdout went away.
+    OutputClosed,
+}
+
+/// How a `dev exec` command talks to the caller.
+enum ExecIo {
+    /// Separate byte streams; stdin only with `-i`.
+    Piped(PipedStdio),
+    /// The caller's terminal, with keystrokes forwarded untouched.
+    RawTty,
+}
+
+impl ExecIo {
+    fn chosen(options: &ExecOptions<'_>, stdio: PipedStdio) -> Self {
+        if options.tty {
+            return Self::RawTty;
+        }
+        if options.interactive {
+            return Self::Piped(stdio);
+        }
+        Self::Piped(PipedStdio {
+            stdin: None,
+            ..stdio
+        })
+    }
+
+    /// With no session to hang up, the runtime is asked to kill the command
+    /// when its output can no longer be relayed.
+    fn unrecorded(self) -> Self {
+        match self {
+            Self::Piped(stdio) => Self::Piped(PipedStdio {
+                kill_on_output_failure: true,
+                ..stdio
+            }),
+            Self::RawTty => Self::RawTty,
+        }
+    }
+}
+
+/// Where and as whom a `dev exec` runs.
+#[derive(Clone, Copy)]
+struct ExecTarget<'a> {
+    runtime: &'a dyn ContainerRuntime,
+    container_id: &'a str,
+    user: Option<&'a str>,
+    workdir: &'a str,
+    host: &'a session::HostIdentity,
+    secrets: &'a [(String, SecretValue)],
 }
 
 /// Run the command, and end it if this process is told to go away first.
@@ -237,20 +389,50 @@ enum Outcome {
 /// container running it with nothing attached: the daemon keeps the exec alive
 /// whether or not a client is reading. So the command is recorded, and hung up
 /// explicitly when this process is the one that stops.
+///
+/// A run ends in exactly one way:
+/// - the command exited: its status;
+/// - this process received signal N: its own sessions are released, then 128+N;
+/// - whatever reads this process's stdout went away, known only from a failed
+///   write to that stdout ([`DevError::HostOutputClosed`]): its own sessions are
+///   released, then 141 and no error line, as SIGPIPE ends a local command;
+/// - `dev` itself failed: its own sessions are released, since the command may
+///   have started, then 125, with the error printed.
+///
+/// A failed write into the container or to stderr is never the third case.
+/// Every release is bounded by [`session::RELEASE_BUDGET`]. No runtime stops
+/// a recorded command itself. Without a shell (`ShellProbe::Missing`) nothing
+/// was recorded, so no release is attempted, and the command keeps running in
+/// the container unless the runtime kills it (Apple's piped exec does).
 async fn attend_command(
-    runtime: &dyn ContainerRuntime,
-    container_id: &str,
+    target: &ExecTarget<'_>,
     cmd: &[String],
-    user: Option<&str>,
-    workdir: &str,
-    host: &session::HostIdentity,
-    secrets: &[(String, SecretValue)],
-) -> anyhow::Result<Outcome> {
-    let running = run_recorded(runtime, container_id, cmd, user, workdir, host, secrets);
-    match until_signalled(running, runtime, container_id, user, host.pid).await? {
-        Ok(finished) => Ok(Outcome::Finished(finished?)),
+    probe: ShellProbe,
+    io: ExecIo,
+    signals: impl SignalSource,
+) -> Result<Outcome, DevError> {
+    let running = run_command_once(target, cmd, probe, io);
+    match until_signalled(running, signals, target, probe).await {
+        Ok(Ok(code)) => Ok(Outcome::Finished(code)),
+        Ok(Err(failed)) => {
+            release_own_sessions(target, probe).await;
+            match failed {
+                DevError::HostOutputClosed(_) => Ok(Outcome::OutputClosed),
+                failed => Err(failed),
+            }
+        }
         Err(signal) => Ok(Outcome::Signalled(signal)),
     }
+}
+
+/// A run without a shell recorded no session, and a release would only fail
+/// on the missing `/bin/sh` reading the markers.
+async fn release_own_sessions(target: &ExecTarget<'_>, probe: ShellProbe) {
+    if let ShellProbe::Missing = probe {
+        return;
+    }
+    let (runtime, container_id, user) = (target.runtime, target.container_id, target.user);
+    session::release_own_sessions_bounded(runtime, container_id, user, target.host.pid).await;
 }
 
 /// Where the exit signals a command watches for come from.
@@ -323,68 +505,94 @@ impl SignalSource for ExitSignals {
 /// go away first. On a signal, `work` is dropped and then the sessions this
 /// process recorded in the container are hung up, since the daemon would
 /// otherwise keep them running with nothing attached.
-pub(crate) async fn until_signalled<F: std::future::Future>(
+async fn until_signalled<F: std::future::Future>(
     work: F,
-    runtime: &dyn ContainerRuntime,
-    container_id: &str,
-    user: Option<&str>,
-    host_pid: u32,
-) -> anyhow::Result<Result<F::Output, i32>> {
-    let mut signals = ExitSignals::watch()?;
+    mut signals: impl SignalSource,
+    target: &ExecTarget<'_>,
+    probe: ShellProbe,
+) -> Result<F::Output, i32> {
     let mut work = Box::pin(work);
     let signalled = tokio::select! {
-        output = &mut work => return Ok(Ok(output)),
+        output = &mut work => return Ok(output),
         signal = signals.next() => signal,
     };
     drop(work);
-    session::release_own_sessions(runtime, container_id, user, host_pid).await;
-    Ok(Err(signalled))
+    release_own_sessions(target, probe).await;
+    Err(signalled)
 }
 
-/// Run the command so that it can be found again, falling back to running it
-/// plainly in an image that has no shell to record it with.
+/// Run the command so that it can be found again, or plainly when the probe
+/// found no shell to record it with.
 ///
-/// A missing `/bin/sh` reaches this in either of two shapes, and both have to
-/// be caught or an image without a shell would stop being able to run anything
-/// at all: the daemon can decline the exec outright, which arrives as an API
-/// error, or it can accept it and report the start failure as status 127 with
-/// its own message in the output stream.
-async fn run_recorded(
-    runtime: &dyn ContainerRuntime,
-    container_id: &str,
+/// Nothing is ever re-run. The stdin of a failed attempt may already be
+/// consumed, so a recorded run that fails as a missing shell after the probe
+/// saw one is an error, not a reason to run the bare command.
+///
+/// Output is not captured on a TTY, so a missing `/bin/sh` that a runtime
+/// reports there as status 127, with the daemon's message printed on the
+/// terminal, cannot be recognized and passes through as the command's own
+/// status.
+async fn run_command_once(
+    target: &ExecTarget<'_>,
     cmd: &[String],
-    user: Option<&str>,
-    workdir: &str,
-    host: &session::HostIdentity,
-    secrets: &[(String, SecretValue)],
-) -> Result<ExecResult, DevError> {
-    let recorded = session::registered_command(cmd, SessionKind::Exec, host);
-    match runtime
-        .exec(container_id, &recorded, user, Some(workdir), secrets)
-        .await
-    {
-        Err(e) if runtime.exec_reports_missing_command(&e) => {
+    probe: ShellProbe,
+    io: ExecIo,
+) -> Result<i32, DevError> {
+    let ExecTarget {
+        runtime,
+        container_id,
+        user,
+        workdir,
+        host,
+        secrets,
+    } = *target;
+    let (argv, io) = match probe {
+        ShellProbe::Missing => (cmd.to_vec(), io.unrecorded()),
+        ShellProbe::Present => (
+            session::registered_command(cmd, SessionKind::Exec, host),
+            io,
+        ),
+    };
+    let workdir = Some(workdir);
+    let result = match io {
+        ExecIo::Piped(stdio) => {
             runtime
-                .exec(container_id, cmd, user, Some(workdir), secrets)
+                .exec_piped(container_id, &argv, user, workdir, secrets, stdio)
                 .await
         }
-        Ok(result) if reports_missing_shell(&result) => {
+        ExecIo::RawTty => {
             runtime
-                .exec(container_id, cmd, user, Some(workdir), secrets)
+                .exec_interactive_raw(container_id, &argv, user, workdir, secrets)
                 .await
         }
+    };
+    match probe {
+        ShellProbe::Present => refuse_missing_shell(runtime, result),
+        ShellProbe::Missing => result,
+    }
+}
+
+/// Turns a recorded run's missing-command failure into an error naming `/bin/sh`.
+fn refuse_missing_shell(
+    runtime: &dyn ContainerRuntime,
+    result: Result<i32, DevError>,
+) -> Result<i32, DevError> {
+    match result {
+        Err(e) if runtime.exec_reports_missing_command(&e) => Err(DevError::Runtime(format!(
+            "the container has no /bin/sh to record the session with; nothing ran: {e}"
+        ))),
         other => other,
     }
 }
 
-/// Whether a completed exec means the recording shell never started.
+/// Whether the sweep's reply means the image has no `/bin/sh`.
 ///
-/// Falling back runs the command a second time, so this has to be sure the
-/// first attempt ran nothing. Three things have to agree before it is: the
-/// status a runtime uses for a command it could not start, a message that is
-/// the *runtime* announcing that failure rather than a shell reporting
-/// anything, and that message being the whole of the output — a command that
-/// ran would have said something of its own first.
+/// A wrong answer means an unrecorded run or a 125, never a second run. It
+/// answers yes only when three things agree: the status a runtime uses for a
+/// command it could not start, a message that is the *runtime* announcing that
+/// failure rather than a shell reporting anything, and that message being the
+/// whole of the output — a command that ran would have said something of its
+/// own first.
 ///
 /// The message arrives on stdout, not stderr: the daemon writes it into the
 /// exec's output stream rather than answering the API call with it, so which
@@ -410,15 +618,20 @@ fn reports_missing_shell(result: &ExecResult) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::run_with_runtime;
+    use super::{
+        CallerIo, ExecIo, ExecOptions, ExecTarget, Outcome, ScriptedSignals, ShellProbe,
+        attend_command, exit_status, run_with_runtime,
+    };
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
-    use crate::devcontainer::secrets::up_store::{FakeUpStore, is_up_store_exec, up_store_key};
+    use crate::devcontainer::secrets::up_store::{FakeUpStore, up_store_key};
     use crate::devcontainer::secrets::validate::with_base;
     use crate::devcontainer::secrets::{SecretValue, expose, secrets_json};
     use crate::error::DevError;
+    use crate::runtime::fake_daemon::{capture, read_captured};
+    use crate::runtime::piped::write_host_stdout;
     use crate::runtime::{
         AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-        ExecResult, ImageMetadata,
+        ExecResult, ImageMetadata, PipedStdio,
     };
     use crate::util::paths::DevHome;
     use crate::util::workspace_labels;
@@ -427,6 +640,14 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::sync::Notify;
+
+    const PLAIN: ExecOptions<'static> = ExecOptions {
+        user: None,
+        interactive: false,
+        tty: false,
+    };
 
     fn unused<T>() -> BoxFut<'static, T> {
         Box::pin(async { Err(DevError::Runtime("unused fake runtime method".into())) })
@@ -448,6 +669,28 @@ mod tests {
         /// exec reporting the start failure as status 127.
         shell_missing_as_status: bool,
         store: FakeUpStore,
+        /// What the user's command, run through `exec_piped`, was asked to do.
+        piped: Arc<Mutex<Vec<ExecCall>>>,
+        /// What the command read from stdin, or `None` when it was given none.
+        stdin_seen: Arc<Mutex<Option<Vec<u8>>>>,
+        printing: (Vec<u8>, Vec<u8>, i32),
+        /// The sweep finds a shell, but the recorded run does not.
+        shell_lost_before_the_run: bool,
+        refuses_the_exec: bool,
+        holds_until: Option<Arc<Notify>>,
+        /// What the user's command, run through `exec_interactive_raw`, was asked to do.
+        raw_ttys: Arc<Mutex<Vec<ExecCall>>>,
+        /// The marker a recorded run leaves, answered to every marker read once
+        /// the command has been run.
+        recorded_marker: Option<String>,
+        /// A marker read after the command has run is never answered.
+        release_never_answers: bool,
+        /// What the user's command, run through `exec_interactive_raw`, fails with.
+        raw_failure: Option<fn() -> DevError>,
+        /// How many marker reads came after the command had run, as a release's do.
+        releases_tried: Arc<Mutex<usize>>,
+        /// Whether each piped run asked to be killed once its output failed.
+        kill_on_output_failure: Arc<Mutex<Vec<bool>>>,
     }
 
     impl ExecFakeRuntime {
@@ -466,7 +709,138 @@ mod tests {
                 without_a_shell: false,
                 shell_missing_as_status: false,
                 store: FakeUpStore::default(),
+                piped: Arc::new(Mutex::new(Vec::new())),
+                stdin_seen: Arc::new(Mutex::new(None)),
+                printing: (Vec::new(), Vec::new(), 0),
+                shell_lost_before_the_run: false,
+                refuses_the_exec: false,
+                holds_until: None,
+                raw_ttys: Arc::new(Mutex::new(Vec::new())),
+                recorded_marker: None,
+                release_never_answers: false,
+                raw_failure: None,
+                releases_tried: Arc::new(Mutex::new(0)),
+                kill_on_output_failure: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        fn tried_a_release(&self) -> bool {
+            *self.releases_tried.lock().unwrap() > 0
+        }
+
+        fn kill_on_output_failure_asked(&self) -> Vec<bool> {
+            self.kill_on_output_failure.lock().unwrap().clone()
+        }
+
+        /// The daemon stops answering once the command has run, so a release
+        /// waits for a reply that never comes.
+        fn never_answering_a_release(mut self) -> Self {
+            self.release_never_answers = true;
+            self
+        }
+
+        fn failing_the_tty_with(mut self, failure: fn() -> DevError) -> Self {
+            self.raw_failure = Some(failure);
+            self
+        }
+
+        /// Whether `cmd` reads the session markers after the user's command
+        /// has run, as a release does.
+        fn reads_markers_after_the_run(&self, cmd: &[String]) -> bool {
+            let marker_read = crate::session::is_session_machinery(cmd)
+                && cmd
+                    .get(2)
+                    .is_some_and(|script| script.starts_with("for f in"));
+            let has_run = !self.piped.lock().unwrap().is_empty() || !self.raw_ttys().is_empty();
+            marker_read && has_run
+        }
+
+        /// How the container answers one of `dev`'s own execs.
+        fn bookkeeping_reply(&self, cmd: &[String]) -> Result<ExecResult, DevError> {
+            let no_shell = self.without_a_shell && cmd.first().is_some_and(|arg| arg == "/bin/sh");
+            match (no_shell, self.shell_missing_as_status) {
+                // The daemon declining the exec outright.
+                (true, false) => Err(DevError::Runtime(
+                    r#"exec: "/bin/sh": no such file or directory"#.into(),
+                )),
+                // The daemon accepting it and reporting the start failure
+                // as a status, which is what Docker Desktop does in
+                // practice — verbatim, down to the wording and the stream
+                // it arrives on, which is stdout rather than stderr.
+                (true, true) => Ok(ExecResult {
+                    exit_code: 127,
+                    stdout: "OCI runtime exec failed: exec failed: unable to start \
+                             container process: exec: \"/bin/sh\": stat /bin/sh: no such \
+                             file or directory"
+                        .to_string(),
+                    stderr: String::new(),
+                }),
+                _ => Ok(ExecResult {
+                    exit_code: 0,
+                    stdout: self.markers_for(cmd),
+                    stderr: String::new(),
+                }),
+            }
+        }
+
+        /// The session `recording_its_session` left, to a marker read once
+        /// the command has run.
+        fn markers_for(&self, cmd: &[String]) -> String {
+            match &self.recorded_marker {
+                Some(marker) if self.reads_markers_after_the_run(cmd) => marker.clone(),
+                _ => String::new(),
+            }
+        }
+
+        /// The command's run records a session belonging to this process, so
+        /// a release has something to hang up.
+        fn recording_its_session(mut self) -> Self {
+            self.recorded_marker = Some(format!(
+                "720 720 {} start exec ttys001\n",
+                std::process::id()
+            ));
+            self
+        }
+
+        /// Whether a kill was sent for the session `recording_its_session` left.
+        fn hung_up_the_recorded_session(&self) -> bool {
+            self.session_execs()
+                .iter()
+                .any(|(cmd, ..)| cmd.iter().any(|word| word == "s:720:720"))
+        }
+
+        fn without_a_container(workspace: &Path, config_path: &Path) -> Self {
+            let mut runtime = Self::running_for(workspace, config_path);
+            runtime.containers.clear();
+            runtime
+        }
+
+        fn printing(mut self, stdout: &[u8], stderr: &[u8], exit: i32) -> Self {
+            self.printing = (stdout.to_vec(), stderr.to_vec(), exit);
+            self
+        }
+
+        fn losing_its_shell_before_the_run(mut self) -> Self {
+            self.shell_lost_before_the_run = true;
+            self
+        }
+
+        fn refusing_the_exec(mut self) -> Self {
+            self.refuses_the_exec = true;
+            self
+        }
+
+        fn holding_until(mut self, release: Arc<Notify>) -> Self {
+            self.holds_until = Some(release);
+            self
+        }
+
+        fn raw_ttys(&self) -> Vec<ExecCall> {
+            self.raw_ttys.lock().unwrap().clone()
+        }
+
+        fn stdin_seen(&self) -> Option<Vec<u8>> {
+            self.stdin_seen.lock().unwrap().clone()
         }
 
         fn storing(mut self, pairs: &[(&str, &str)]) -> Self {
@@ -489,17 +863,10 @@ mod tests {
             self
         }
 
-        /// The commands somebody asked for, without `dev`'s own bookkeeping.
-        fn execs(&self) -> Vec<ExecCall> {
-            self.execs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(cmd, ..)| {
-                    !crate::session::is_session_machinery(cmd) && !is_up_store_exec(cmd)
-                })
-                .cloned()
-                .collect()
+        /// The commands somebody asked for, which reach `exec_piped`; `dev`'s
+        /// own bookkeeping goes through the buffered `exec`.
+        fn piped_commands(&self) -> Vec<ExecCall> {
+            self.piped.lock().unwrap().clone()
         }
 
         /// Reads of the in-container up store, which are not the user's command.
@@ -579,40 +946,72 @@ mod tests {
                 workdir.map(str::to_string),
                 expose(env),
             ));
+            if self.reads_markers_after_the_run(cmd) {
+                *self.releases_tried.lock().unwrap() += 1;
+            }
             if let Some(reply) = self.store.answer(cmd) {
                 return Box::pin(async move { Ok(reply) });
             }
-            let no_shell = self.without_a_shell && cmd.first().is_some_and(|arg| arg == "/bin/sh");
-            let as_status = self.shell_missing_as_status;
-            Box::pin(async move {
-                match (no_shell, as_status) {
-                    // The daemon declining the exec outright.
-                    (true, false) => Err(DevError::Runtime(
-                        r#"exec: "/bin/sh": no such file or directory"#.into(),
-                    )),
-                    // The daemon accepting it and reporting the start failure
-                    // as a status, which is what Docker Desktop does in
-                    // practice — verbatim, down to the wording and the stream
-                    // it arrives on, which is stdout rather than stderr.
-                    (true, true) => Ok(ExecResult {
-                        exit_code: 127,
-                        stdout: "OCI runtime exec failed: exec failed: unable to start \
-                                 container process: exec: \"/bin/sh\": stat /bin/sh: no such \
-                                 file or directory"
-                            .to_string(),
-                        stderr: String::new(),
-                    }),
-                    _ => Ok(ExecResult {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    }),
-                }
-            })
+            if self.release_never_answers && self.reads_markers_after_the_run(cmd) {
+                return Box::pin(std::future::pending());
+            }
+            let reply = self.bookkeeping_reply(cmd);
+            Box::pin(async move { reply })
         }
 
         fn exec_reports_missing_command(&self, error: &DevError) -> bool {
             matches!(error, DevError::Runtime(message) if message.contains("no such file"))
+        }
+
+        fn exec_piped(
+            &self,
+            _id: &str,
+            cmd: &[String],
+            user: Option<&str>,
+            workdir: Option<&str>,
+            env: &[(String, SecretValue)],
+            mut stdio: PipedStdio,
+        ) -> BoxFut<'_, i32> {
+            self.piped.lock().unwrap().push((
+                cmd.to_vec(),
+                user.map(str::to_string),
+                workdir.map(str::to_string),
+                expose(env),
+            ));
+            self.kill_on_output_failure
+                .lock()
+                .unwrap()
+                .push(stdio.kill_on_output_failure);
+            let no_shell = (self.without_a_shell || self.shell_lost_before_the_run)
+                && cmd.first().is_some_and(|arg| arg == "/bin/sh");
+            let refuses = self.refuses_the_exec;
+            let (out, err, exit) = self.printing.clone();
+            let stdin_seen = self.stdin_seen.clone();
+            let holds_until = self.holds_until.clone();
+            Box::pin(async move {
+                if no_shell {
+                    return Err(DevError::Runtime(
+                        r#"exec: "/bin/sh": no such file or directory"#.into(),
+                    ));
+                }
+                if refuses {
+                    return Err(DevError::Runtime("exec refused".into()));
+                }
+                if let Some(mut stdin) = stdio.stdin {
+                    let mut input = Vec::new();
+                    stdin.read_to_end(&mut input).await.unwrap();
+                    *stdin_seen.lock().unwrap() = Some(input);
+                }
+                // A failed stdout write ends the relay and a failed stderr
+                // write does not, as in docker's demux.
+                write_host_stdout(&mut stdio.stdout, &out).await?;
+                let _ = stdio.stderr.write_all(&err).await;
+                let _ = stdio.stderr.flush().await;
+                if let Some(release) = holds_until {
+                    release.notified().await;
+                }
+                Ok(exit)
+            })
         }
 
         fn exec_interactive(
@@ -624,6 +1023,28 @@ mod tests {
             _env: &[(String, SecretValue)],
         ) -> BoxFut<'_, i32> {
             unused()
+        }
+
+        fn exec_interactive_raw(
+            &self,
+            _id: &str,
+            cmd: &[String],
+            user: Option<&str>,
+            workdir: Option<&str>,
+            env: &[(String, SecretValue)],
+        ) -> BoxFut<'_, i32> {
+            let call = (
+                cmd.to_vec(),
+                user.map(str::to_string),
+                workdir.map(str::to_string),
+                expose(env),
+            );
+            self.raw_ttys.lock().unwrap().push(call);
+            let ran = match self.raw_failure {
+                Some(failure) => Err(failure()),
+                None => Ok(self.printing.2),
+            };
+            Box::pin(async move { ran })
         }
 
         fn inspect_container(&self, _id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -713,6 +1134,75 @@ mod tests {
         registry_with(workspace, FakeProvider::recording())
     }
 
+    /// For tests that do not look at output; the writers discard it. Stdin is
+    /// not a terminal.
+    fn silent_stdio() -> CallerIo {
+        piped(PipedStdio {
+            stdin: Some(Box::new(std::io::Cursor::new(Vec::new()))),
+            stdout: Box::new(tokio::io::sink()),
+            stderr: Box::new(tokio::io::sink()),
+            kill_on_output_failure: false,
+        })
+    }
+
+    /// A caller whose stdin is not a terminal.
+    fn piped(stdio: PipedStdio) -> CallerIo {
+        CallerIo {
+            stdio,
+            stdin_is_terminal: false,
+        }
+    }
+
+    /// [`silent_stdio`] with a terminal on stdin, as `-t` needs.
+    fn silent_terminal() -> CallerIo {
+        CallerIo {
+            stdin_is_terminal: true,
+            ..silent_stdio()
+        }
+    }
+
+    /// What the command wrote to each host stream, readable once the run has
+    /// dropped its ends.
+    struct Captured {
+        stdout: DuplexStream,
+        stderr: DuplexStream,
+    }
+
+    /// Two separate writers, so a test can tell which stream a byte took.
+    fn captured_stdio(stdin: &[u8]) -> (CallerIo, Captured) {
+        let (stdout, stdout_seen) = capture();
+        let (stderr, stderr_seen) = capture();
+        let stdio = PipedStdio {
+            stdin: Some(Box::new(std::io::Cursor::new(stdin.to_vec()))),
+            stdout,
+            stderr,
+            kill_on_output_failure: false,
+        };
+        let seen = Captured {
+            stdout: stdout_seen,
+            stderr: stderr_seen,
+        };
+        (piped(stdio), seen)
+    }
+
+    async fn run_cargo_test(
+        workspace: &Path,
+        runtime: &ExecFakeRuntime,
+        options: ExecOptions<'_>,
+        stdio: CallerIo,
+    ) -> anyhow::Result<i32> {
+        run_with_runtime(
+            workspace,
+            runtime,
+            options,
+            &words(&["cargo", "test"]),
+            &silent_registry(workspace),
+            &DevHome::at(workspace.join("dev-home")),
+            stdio,
+        )
+        .await
+    }
+
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
     }
@@ -725,15 +1215,16 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
-        let execs = runtime.execs();
+        let execs = runtime.piped_commands();
         assert_eq!(execs.len(), 1);
         assert_eq!(execs[0].2.as_deref(), Some("/srv/app/packages/api"));
     }
@@ -748,10 +1239,11 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
@@ -769,15 +1261,16 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
-        let cmd = &runtime.execs()[0].0;
+        let cmd = &runtime.piped_commands()[0].0;
         assert_eq!(cmd[0], "/bin/sh");
         assert_eq!(cmd[1], "-c");
         assert!(cmd[2].contains("> /tmp/.dev-session-$$"));
@@ -809,15 +1302,16 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &hostile,
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
-        let cmd = &runtime.execs()[0].0;
+        let cmd = &runtime.piped_commands()[0].0;
         // $0 names the session, and the caller's words follow it verbatim.
         assert_eq!(cmd[3], "dev-exec");
         assert_eq!(&cmd[4..], hostile.as_slice());
@@ -835,23 +1329,23 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should fall back to the bare command");
 
-        let execs = runtime.execs();
+        let execs = runtime.piped_commands();
         assert_eq!(
             execs.len(),
-            2,
-            "the wrapper is tried first, then the command"
+            1,
+            "the probe saw no shell, so only the command"
         );
-        assert_eq!(execs[0].0[0], "/bin/sh");
-        assert_eq!(execs[1].0, words(&["cargo", "test"]));
-        assert_eq!(execs[1].2.as_deref(), Some("/srv/app/packages/api"));
+        assert_eq!(execs[0].0, words(&["cargo", "test"]));
+        assert_eq!(execs[0].2.as_deref(), Some("/srv/app/packages/api"));
     }
 
     /// The same thing, in the shape Docker Desktop actually answers with: the
@@ -868,17 +1362,19 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &silent_registry(workspace.path()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should fall back to the bare command");
 
-        let execs = runtime.execs();
-        assert_eq!(execs.len(), 2);
-        assert_eq!(execs[1].0, words(&["cargo", "test"]));
+        let execs = runtime.piped_commands();
+        assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].0, words(&["cargo", "test"]));
+        assert_eq!(execs[0].2.as_deref(), Some("/srv/app/packages/api"));
     }
 
     const TWO_SECRETS: &str = r#"{"version":1,"secrets":{
@@ -901,16 +1397,17 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), provider.clone()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
         assert_eq!(
-            runtime.execs()[0].3,
+            runtime.piped_commands()[0].3,
             vec![
                 ("TOKEN".to_string(), "hunter2".to_string()),
                 ("API_KEY".to_string(), "s3cret".to_string()),
@@ -918,8 +1415,8 @@ mod tests {
         );
     }
 
-    /// The missing-shell fallback runs the command twice. Paying for a second
-    /// biometric prompt to do it would be indefensible.
+    /// A second biometric prompt for the same command would be indefensible, so
+    /// the one bare run carries what the single resolution produced.
     #[tokio::test]
     async fn secrets_are_resolved_once_per_invocation_not_once_per_exec() {
         let (workspace, config_path) = workspace_with_secrets(TWO_SECRETS);
@@ -930,17 +1427,22 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), provider.clone()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should fall back to the bare command");
 
-        let execs = runtime.execs();
-        assert_eq!(execs.len(), 2);
-        assert_eq!(execs[0].3, execs[1].3);
+        let execs = runtime.piped_commands();
+        assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].0, words(&["cargo", "test"]));
+        assert_eq!(
+            execs[0].3,
+            vec![pair("TOKEN", "hunter2"), pair("API_KEY", "s3cret")]
+        );
         assert_eq!(provider.calls(), 1);
     }
 
@@ -956,16 +1458,17 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), answers()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
         assert_eq!(
-            runtime.execs()[0].3,
+            runtime.piped_commands()[0].3,
             vec![("TOKEN".to_string(), "hunter2".to_string())]
         );
     }
@@ -979,15 +1482,16 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), provider.clone()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
-        assert!(runtime.execs()[0].3.is_empty());
+        assert!(runtime.piped_commands()[0].3.is_empty());
         assert_eq!(provider.calls(), 0);
     }
 
@@ -1001,16 +1505,17 @@ mod tests {
         let err = run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), FakeProvider::failing_for("TOKEN")),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect_err("a required secret that cannot resolve fails the command");
 
         assert!(err.to_string().contains("TOKEN"), "{err}");
-        assert!(runtime.execs().is_empty());
+        assert!(runtime.piped_commands().is_empty());
         assert!(!runtime.was_swept());
     }
 
@@ -1028,16 +1533,17 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), provider),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("an optional secret that fails is not fatal");
 
         assert_eq!(
-            runtime.execs()[0].3,
+            runtime.piped_commands()[0].3,
             vec![("API_KEY".to_string(), "s3cret".to_string())]
         );
     }
@@ -1052,15 +1558,16 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), answers()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
 
-        let cmd = &runtime.execs()[0].0;
+        let cmd = &runtime.piped_commands()[0].0;
         assert!(cmd[2].contains("dev-session"), "the recording script");
         for word in cmd {
             assert!(!word.contains("hunter2"), "{word}");
@@ -1078,10 +1585,11 @@ mod tests {
         run_with_runtime(
             workspace.path(),
             &runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace.path(), answers()),
             &DevHome::at(workspace.path().join("dev-home")),
+            silent_stdio(),
         )
         .await
         .expect("dev exec should run the command");
@@ -1106,10 +1614,11 @@ mod tests {
             run_with_runtime(
                 workspace.path(),
                 &runtime,
-                None,
+                PLAIN,
                 &words(&["cargo", "test"]),
                 &registry,
                 &DevHome::at(workspace.path().join("dev-home")),
+                silent_stdio(),
             )
             .await
             .expect("dev exec should run the command");
@@ -1122,14 +1631,15 @@ mod tests {
         workspace: &Path,
         runtime: &ExecFakeRuntime,
         provider: &FakeProvider,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i32> {
         run_with_runtime(
             workspace,
             runtime,
-            None,
+            PLAIN,
             &words(&["cargo", "test"]),
             &registry_with(workspace, provider.clone()),
             &DevHome::at(workspace.join("dev-home")),
+            silent_stdio(),
         )
         .await
     }
@@ -1156,7 +1666,7 @@ mod tests {
 
         assert_eq!(provider.calls(), 0);
         assert!(runtime.store_reads().is_empty());
-        assert!(runtime.execs()[0].3.is_empty());
+        assert!(runtime.piped_commands()[0].3.is_empty());
     }
 
     #[tokio::test]
@@ -1175,7 +1685,10 @@ mod tests {
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].1.as_deref(), Some("root"));
         assert!(reads[0].3.is_empty());
-        assert_eq!(runtime.execs()[0].3, vec![pair("TOKEN", "from-store")]);
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "from-store")]
+        );
     }
 
     #[tokio::test]
@@ -1191,7 +1704,10 @@ mod tests {
 
         assert_eq!(provider.calls(), 1);
         assert!(runtime.store_reads().is_empty());
-        assert_eq!(runtime.execs()[0].3, vec![pair("TOKEN", "from-provider")]);
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "from-provider")]
+        );
     }
 
     #[tokio::test]
@@ -1216,7 +1732,7 @@ mod tests {
         assert_eq!(provider.batch_keys(), vec![vec!["E".to_string()]]);
         assert_eq!(runtime.store_reads().len(), 1);
         assert_eq!(
-            runtime.execs()[0].3,
+            runtime.piped_commands()[0].3,
             vec![pair("U", "from-store"), pair("E", "e-provider")]
         );
     }
@@ -1239,7 +1755,7 @@ mod tests {
         assert!(message.contains("TOKEN, API_KEY"), "{message}");
         assert!(message.contains("dev up"), "{message}");
         assert_eq!(provider.calls(), 0);
-        assert!(runtime.execs().is_empty());
+        assert!(runtime.piped_commands().is_empty());
         assert!(!runtime.was_swept());
     }
 
@@ -1258,7 +1774,10 @@ mod tests {
             .await
             .expect("an optional up secret that is not stored is not fatal");
 
-        assert_eq!(runtime.execs()[0].3, vec![pair("API_KEY", "from-store")]);
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("API_KEY", "from-store")]
+        );
     }
 
     #[tokio::test]
@@ -1271,7 +1790,10 @@ mod tests {
             .await
             .expect("dev exec should run the command");
 
-        assert_eq!(runtime.execs()[0].3, vec![pair("TOKEN", "from-store")]);
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "from-store")]
+        );
     }
 
     #[tokio::test]
@@ -1306,7 +1828,7 @@ mod tests {
             .expect("an unreadable store costs only optional up keys");
 
         assert_eq!(runtime.store_reads().len(), 1);
-        assert_eq!(runtime.execs()[0].3, vec![pair("E", "e-provider")]);
+        assert_eq!(runtime.piped_commands()[0].3, vec![pair("E", "e-provider")]);
     }
 
     #[tokio::test]
@@ -1361,7 +1883,7 @@ mod tests {
             .expect_err("a required up key needs a readable store");
 
         assert!(err.to_string().contains("od is missing"), "{err}");
-        assert!(runtime.execs().is_empty());
+        assert!(runtime.piped_commands().is_empty());
     }
 
     /// A Compose workspace with no `secrets.json` of its own, under a base file
@@ -1395,12 +1917,15 @@ mod tests {
 
         assert_eq!(provider.calls(), 0);
         assert_eq!(runtime.store_reads().len(), 1);
-        assert_eq!(runtime.execs()[0].3, vec![pair("TOKEN", "from-store")]);
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "from-store")]
+        );
     }
 
-    /// Falling back runs the command again, so the only thing that may trigger
-    /// it is the runtime saying it could not start the shell. A command of the
-    /// user's that merely exits 127 has already run.
+    /// The probe's reply decides whether the command is recorded, so only the
+    /// runtime saying it could not start the shell may count as a missing one.
+    /// A command of the user's that merely exits 127 has already run.
     #[test]
     fn a_command_that_ran_is_never_run_a_second_time() {
         use super::reports_missing_shell;
@@ -1440,5 +1965,550 @@ mod tests {
             ""
         )));
         assert!(!reports_missing_shell(&ran(0, "", "")));
+    }
+
+    const INTERACTIVE: ExecOptions<'static> = ExecOptions {
+        user: None,
+        interactive: true,
+        tty: false,
+    };
+
+    const TTY: ExecOptions<'static> = ExecOptions {
+        user: None,
+        interactive: true,
+        tty: true,
+    };
+
+    fn assert_nothing_ran(runtime: &ExecFakeRuntime) {
+        assert!(runtime.piped_commands().is_empty());
+        assert!(runtime.raw_ttys().is_empty());
+        assert!(!runtime.was_swept());
+    }
+
+    #[tokio::test]
+    async fn a_tty_exec_runs_raw_and_records_an_exec_session() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+
+        run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal())
+            .await
+            .expect("dev exec -it should run the command");
+
+        let calls = runtime.raw_ttys();
+        assert_eq!(calls.len(), 1);
+        let (cmd, _user, workdir, _env) = &calls[0];
+        assert_eq!(cmd[0], "/bin/sh");
+        assert!(cmd[2].contains("'exec'") && cmd[2].contains("> /tmp/.dev-session-$$"));
+        assert_eq!(cmd[3], "dev-exec");
+        assert_eq!(&cmd[4..], &words(&["cargo", "test"])[..]);
+        assert_eq!(workdir.as_deref(), Some("/srv/app/packages/api"));
+        assert!(runtime.piped_commands().is_empty());
+        let buffered = runtime.execs.lock().unwrap().clone();
+        assert!(
+            buffered
+                .iter()
+                .all(|(cmd, ..)| crate::session::is_session_machinery(cmd)),
+            "the user's command must not run through the buffered exec"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tty_exec_carries_the_sessions_secrets() {
+        let (workspace, config_path) = workspace_with_secrets(TWO_SECRETS);
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+
+        run_with_runtime(
+            workspace.path(),
+            &runtime,
+            TTY,
+            &words(&["cargo", "test"]),
+            &registry_with(workspace.path(), answers()),
+            &DevHome::at(workspace.path().join("dev-home")),
+            silent_terminal(),
+        )
+        .await
+        .expect("dev exec -it should run the command");
+
+        assert_eq!(
+            runtime.raw_ttys()[0].3,
+            vec![
+                ("TOKEN".to_string(), "hunter2".to_string()),
+                ("API_KEY".to_string(), "s3cret".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tty_exec_passes_the_inner_status_through() {
+        for code in [42, 0] {
+            let (workspace, config_path) = workspace_with_config();
+            let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                .printing(b"", b"", code);
+
+            let status = run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal())
+                .await
+                .expect("dev exec -it should run the command");
+
+            assert_eq!(status, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn tty_without_interactive_is_a_usage_error_before_anything_runs() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let options = ExecOptions {
+            interactive: false,
+            ..TTY
+        };
+
+        let result = run_cargo_test(workspace.path(), &runtime, options, silent_terminal()).await;
+
+        assert!(result.as_ref().unwrap_err().to_string().contains("-it"));
+        assert_eq!(exit_status(result), 125);
+        assert_nothing_ran(&runtime);
+    }
+
+    #[tokio::test]
+    async fn tty_without_a_terminal_stdin_is_refused_with_dockers_wording() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let result = run_cargo_test(workspace.path(), &runtime, TTY, silent_stdio()).await;
+
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("the input device is not a TTY")
+        );
+        assert_eq!(exit_status(result), 125);
+        assert_nothing_ran(&runtime);
+    }
+
+    #[tokio::test]
+    async fn the_interactive_rule_is_checked_before_the_terminal_rule() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let options = ExecOptions {
+            interactive: false,
+            ..TTY
+        };
+
+        let result = run_cargo_test(workspace.path(), &runtime, options, silent_stdio()).await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("-it"));
+        assert!(!message.contains("not a TTY"));
+    }
+
+    #[tokio::test]
+    async fn stdin_reaches_the_command_only_with_dash_i() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let (stdio, _seen) = captured_stdio(b"ping\n");
+
+        run_cargo_test(workspace.path(), &runtime, INTERACTIVE, stdio)
+            .await
+            .expect("dev exec should run the command");
+
+        assert_eq!(runtime.stdin_seen().as_deref(), Some(&b"ping\n"[..]));
+    }
+
+    #[tokio::test]
+    async fn without_dash_i_the_command_reads_eof_at_once() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let (stdio, _seen) = captured_stdio(b"ping\n");
+
+        run_cargo_test(workspace.path(), &runtime, PLAIN, stdio)
+            .await
+            .expect("dev exec should run the command");
+
+        assert_eq!(runtime.stdin_seen(), None, "no stdin is attached at all");
+    }
+
+    /// T3 reads the protocol from stdout and a process id marker from stderr,
+    /// so one byte on the wrong stream breaks one of them.
+    #[tokio::test]
+    async fn with_dash_i_stdout_and_stderr_stay_apart() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path).printing(
+            b"{\"protocol\":1}\n",
+            b"PID 4242\n",
+            0,
+        );
+        let (stdio, seen) = captured_stdio(b"{\"type\":\"init\"}\n");
+
+        run_cargo_test(workspace.path(), &runtime, INTERACTIVE, stdio)
+            .await
+            .expect("dev exec should run the command");
+
+        let stdout = read_captured(seen.stdout).await;
+        let stderr = read_captured(seen.stderr).await;
+        assert_eq!(stdout, b"{\"protocol\":1}\n");
+        assert_eq!(stderr, b"PID 4242\n");
+        assert!(!String::from_utf8_lossy(&stdout).contains("PID"));
+        assert!(!String::from_utf8_lossy(&stderr).contains("protocol"));
+    }
+
+    #[tokio::test]
+    async fn binary_output_passes_through_byte_exact_and_streams_stay_apart() {
+        let (workspace, config_path) = workspace_with_config();
+        let out = [0x00, 0xff, 0xfe, b'\n', 0x80];
+        let err = [0xc3, 0x28];
+        let runtime =
+            ExecFakeRuntime::running_for(workspace.path(), &config_path).printing(&out, &err, 0);
+        let (stdio, seen) = captured_stdio(b"");
+
+        run_cargo_test(workspace.path(), &runtime, PLAIN, stdio)
+            .await
+            .expect("dev exec should run the command");
+
+        assert_eq!(read_captured(seen.stdout).await, out);
+        assert_eq!(read_captured(seen.stderr).await, err);
+    }
+
+    #[tokio::test]
+    async fn output_reaches_the_caller_before_the_command_exits() {
+        let (workspace, config_path) = workspace_with_config();
+        let release = Arc::new(Notify::new());
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .printing(b"first", b"", 0)
+            .holding_until(release.clone());
+        let (stdio, mut seen) = captured_stdio(b"");
+
+        let run = run_cargo_test(workspace.path(), &runtime, PLAIN, stdio);
+        tokio::pin!(run);
+        let mut first = [0u8; 5];
+        let budget = std::time::Duration::from_secs(5);
+        tokio::select! {
+            finished = &mut run => panic!("the command was still held, yet dev exec finished: {finished:?}"),
+            read = tokio::time::timeout(budget, seen.stdout.read_exact(&mut first)) => {
+                read.expect("output should arrive while the command runs").unwrap();
+            }
+        }
+        assert_eq!(&first, b"first");
+
+        release.notify_one();
+        assert_eq!(run.await.unwrap(), 0);
+    }
+
+    /// `dev exec -- yes | head -1`: once `head` exits, the output has nowhere
+    /// to go. That ends `dev exec` as SIGPIPE ends a local command, silently and
+    /// with 141, and hangs up the container's side, which would otherwise run
+    /// on with nobody reading it.
+    #[tokio::test]
+    async fn a_reader_that_goes_away_ends_the_command_as_sigpipe_would() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .printing(b"y\n", b"", 0)
+            .recording_its_session();
+        let (stdio, seen) = captured_stdio(b"");
+        drop(seen.stdout);
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, stdio).await;
+
+        assert_eq!(result.as_ref().ok(), Some(&141), "{result:?}");
+        assert!(runtime.hung_up_the_recorded_session());
+    }
+
+    /// `dev exec -it -- yes | head -1`: the same ending through a TTY.
+    #[tokio::test]
+    async fn a_tty_whose_stdout_reader_went_away_ends_as_sigpipe_would() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .failing_the_tty_with(|| DevError::HostOutputClosed(broken_pipe()))
+            .recording_its_session();
+
+        let result = run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal()).await;
+
+        assert_eq!(result.as_ref().ok(), Some(&141), "{result:?}");
+        assert!(runtime.hung_up_the_recorded_session());
+    }
+
+    /// A key write into the container failing has the I/O kind a closed host
+    /// stdout has, and is `dev` failing, not its reader going away. The
+    /// command may still be running, so its session is hung up all the same.
+    #[tokio::test]
+    async fn a_key_write_the_container_refused_is_a_dev_failure_not_sigpipe() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .failing_the_tty_with(|| DevError::Io(broken_pipe()))
+            .recording_its_session();
+
+        let result = run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal()).await;
+
+        assert_eq!(exit_status(result), 125);
+        assert!(runtime.hung_up_the_recorded_session());
+    }
+
+    fn broken_pipe() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+    }
+
+    /// The release after the reader went away gives up on a daemon that never
+    /// answers, at its budget and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_after_the_reader_went_away_is_bounded() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .printing(b"y\n", b"", 0)
+            .recording_its_session()
+            .never_answering_a_release();
+        let (stdout, reader) = capture();
+        drop(reader);
+        let started = tokio::time::Instant::now();
+
+        let ended = bounded_by_twice_the_budget(attend_piped(
+            &runtime,
+            stdout,
+            ShellProbe::Present,
+            ScriptedSignals::after(&[]),
+        ))
+        .await;
+
+        assert_eq!(ended.unwrap(), Outcome::OutputClosed);
+        assert_eq!(started.elapsed(), crate::session::RELEASE_BUDGET);
+    }
+
+    /// The release on a signal gives up the same way.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_after_a_signal_is_bounded() {
+        const SIGNAL_AT: std::time::Duration = std::time::Duration::from_secs(1);
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .holding_until(Arc::new(Notify::new()))
+            .recording_its_session()
+            .never_answering_a_release();
+        let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+        let started = tokio::time::Instant::now();
+
+        let ended = bounded_by_twice_the_budget(attend_piped(
+            &runtime,
+            Box::new(tokio::io::sink()),
+            ShellProbe::Present,
+            signals,
+        ))
+        .await;
+
+        assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+        assert_eq!(
+            started.elapsed(),
+            SIGNAL_AT + crate::session::RELEASE_BUDGET
+        );
+    }
+
+    /// Fails the test, rather than hanging it, when a release is not bounded.
+    /// Registered before anything idles, so under a paused clock it cannot
+    /// fire ahead of the budget it is checking.
+    async fn bounded_by_twice_the_budget<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(crate::session::RELEASE_BUDGET * 2, work)
+            .await
+            .expect("the release must give up within its budget")
+    }
+
+    /// Attend one piped `yes` writing to `stdout`, as this process.
+    async fn attend_piped(
+        runtime: &ExecFakeRuntime,
+        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        probe: ShellProbe,
+        signals: ScriptedSignals,
+    ) -> Result<Outcome, DevError> {
+        let host = crate::session::HostIdentity {
+            pid: std::process::id(),
+            start: "start".to_string(),
+            tty: "-".to_string(),
+        };
+        let target = ExecTarget {
+            runtime,
+            container_id: "container-id",
+            user: None,
+            workdir: "/srv/app",
+            host: &host,
+            secrets: &[],
+        };
+        let io = ExecIo::Piped(PipedStdio {
+            stdin: None,
+            stdout,
+            stderr: Box::new(tokio::io::sink()),
+            kill_on_output_failure: false,
+        });
+        attend_command(&target, &words(&["yes"]), probe, io, signals).await
+    }
+
+    /// An image without a shell recorded nothing, so a reader going away ends
+    /// the run as SIGPIPE would with no release: one would only fail reading
+    /// markers with the missing `/bin/sh` and warn about sessions never made.
+    #[tokio::test]
+    async fn a_shell_less_run_whose_reader_went_away_ends_as_sigpipe_without_a_release() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .printing(b"y\n", b"", 0);
+        let (stdio, seen) = captured_stdio(b"");
+        drop(seen.stdout);
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, stdio).await;
+
+        assert_eq!(result.as_ref().ok(), Some(&141), "{result:?}");
+        assert!(!runtime.tried_a_release());
+    }
+
+    /// `dev` failing on a shell-less run is 125 with no release either.
+    #[tokio::test]
+    async fn a_shell_less_run_dev_failed_exits_125_without_a_release() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .refusing_the_exec();
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, silent_stdio()).await;
+
+        assert_eq!(exit_status(result), 125);
+        assert!(!runtime.tried_a_release());
+    }
+
+    /// A signal hangs up the session a recorded run left.
+    #[tokio::test]
+    async fn a_signal_hangs_up_a_recorded_run() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .holding_until(Arc::new(Notify::new()))
+            .recording_its_session();
+        let signals = ScriptedSignals::after(&[(std::time::Duration::ZERO, libc::SIGTERM)]);
+
+        let ended = attend_piped(
+            &runtime,
+            Box::new(tokio::io::sink()),
+            ShellProbe::Present,
+            signals,
+        )
+        .await;
+
+        assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+        assert!(runtime.hung_up_the_recorded_session());
+    }
+
+    /// A signal ends a shell-less run with no release, as nothing was recorded.
+    #[tokio::test]
+    async fn a_signal_ends_a_shell_less_run_without_a_release() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .holding_until(Arc::new(Notify::new()));
+        let signals = ScriptedSignals::after(&[(std::time::Duration::ZERO, libc::SIGTERM)]);
+
+        let ended = attend_piped(
+            &runtime,
+            Box::new(tokio::io::sink()),
+            ShellProbe::Missing,
+            signals,
+        )
+        .await;
+
+        assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+        assert!(!runtime.tried_a_release());
+    }
+
+    /// Only a run with no session to hang up asks the runtime to kill the
+    /// command once its output fails; a kill would skip a recorded session's
+    /// traps.
+    #[tokio::test]
+    async fn only_a_shell_less_run_asks_to_be_killed_when_its_output_fails() {
+        let (workspace, config_path) = workspace_with_config();
+        let recorded = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let shell_less =
+            ExecFakeRuntime::running_for(workspace.path(), &config_path).without_a_shell();
+
+        run_cargo_test(workspace.path(), &recorded, PLAIN, silent_stdio())
+            .await
+            .unwrap();
+        run_cargo_test(workspace.path(), &shell_less, PLAIN, silent_stdio())
+            .await
+            .unwrap();
+
+        assert_eq!(recorded.kill_on_output_failure_asked(), vec![false]);
+        assert_eq!(shell_less.kill_on_output_failure_asked(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn the_inner_status_is_returned() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime =
+            ExecFakeRuntime::running_for(workspace.path(), &config_path).printing(b"", b"", 3);
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, silent_stdio()).await;
+
+        assert_eq!(*result.as_ref().unwrap(), 3);
+        assert_eq!(exit_status(result), 3);
+    }
+
+    #[tokio::test]
+    async fn dev_s_own_failures_exit_125() {
+        let (workspace, config_path) = workspace_with_config();
+        let none_running = ExecFakeRuntime::without_a_container(workspace.path(), &config_path);
+        let result = run_cargo_test(workspace.path(), &none_running, PLAIN, silent_stdio()).await;
+        assert_eq!(exit_status(result), 125);
+        assert!(none_running.piped_commands().is_empty());
+
+        let refusing =
+            ExecFakeRuntime::running_for(workspace.path(), &config_path).refusing_the_exec();
+        let result = run_cargo_test(workspace.path(), &refusing, PLAIN, silent_stdio()).await;
+        assert_eq!(exit_status(result), 125);
+
+        let (secret_workspace, secret_config) = workspace_with_secrets(TWO_SECRETS);
+        let runtime = ExecFakeRuntime::running_for(secret_workspace.path(), &secret_config);
+        let result = run_command(
+            secret_workspace.path(),
+            &runtime,
+            &FakeProvider::failing_for("TOKEN"),
+        )
+        .await;
+        assert_eq!(exit_status(result), 125);
+        assert!(runtime.piped_commands().is_empty());
+
+        assert_eq!(exit_status(Ok(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn dash_i_in_an_image_without_a_shell_runs_the_bare_command_once_with_stdin() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime =
+            ExecFakeRuntime::running_for(workspace.path(), &config_path).without_a_shell();
+        let (stdio, _seen) = captured_stdio(b"data");
+
+        run_cargo_test(workspace.path(), &runtime, INTERACTIVE, stdio)
+            .await
+            .expect("an image without a shell still runs the command");
+
+        let execs = runtime.piped_commands();
+        assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].0, words(&["cargo", "test"]));
+        assert_eq!(runtime.stdin_seen().as_deref(), Some(&b"data"[..]));
+    }
+
+    /// The stdin of the failed attempt may already be gone, so the bare command
+    /// is never run after a recorded one.
+    #[tokio::test]
+    async fn a_shell_missing_only_at_run_time_is_an_error_never_a_rerun() {
+        for options in [INTERACTIVE, PLAIN] {
+            let (workspace, config_path) = workspace_with_config();
+            let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                .losing_its_shell_before_the_run();
+            let (stdio, _seen) = captured_stdio(b"data");
+
+            let result = run_cargo_test(workspace.path(), &runtime, options, stdio).await;
+
+            let message = format!("{:#}", result.as_ref().expect_err("a dev failure"));
+            assert!(
+                message.contains("no /bin/sh to record the session with; nothing ran"),
+                "{message}"
+            );
+            assert_eq!(exit_status(result), 125);
+            let execs = runtime.piped_commands();
+            assert_eq!(execs.len(), 1, "interactive: {}", options.interactive);
+            assert_eq!(execs[0].0[0], "/bin/sh");
+        }
     }
 }

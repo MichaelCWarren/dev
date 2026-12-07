@@ -14,9 +14,9 @@ use crate::devcontainer::secrets::SecretValue;
 use crate::error::DevError;
 use crate::runtime::host_access::{DetectedDaemon, HostAccess};
 use crate::runtime::paste_bridge;
-use crate::runtime::piped::forward_stdin;
+use crate::runtime::piped::{forward_stdin, write_host_stdout};
 use crate::runtime::terminal_relay::{
-    HostTerminal, RawModeGuard, SessionPeer, StdinReader, UnitFut, relay_terminal,
+    HostTerminal, KeyHandling, RawModeGuard, SessionPeer, StdinReader, UnitFut, relay_terminal,
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
@@ -44,7 +44,7 @@ async fn demux_exec_output<S, O, E>(
     mut output: S,
     stdout: &mut O,
     stderr: &mut E,
-) -> std::io::Result<()>
+) -> Result<(), DevError>
 where
     S: futures_util::Stream<Item = Result<bollard::container::LogOutput, bollard::errors::Error>>
         + Unpin,
@@ -55,11 +55,10 @@ where
     use futures_util::StreamExt;
 
     while let Some(frame) = output.next().await {
-        let frame = frame.map_err(std::io::Error::other)?;
+        let frame = frame.map_err(|e| DevError::Io(std::io::Error::other(e)))?;
         match frame {
             LogOutput::StdOut { message } | LogOutput::Console { message } => {
-                stdout.write_all(&message).await?;
-                stdout.flush().await?;
+                write_host_stdout(stdout, &message).await?;
             }
             LogOutput::StdErr { message } => {
                 let _ = stderr.write_all(&message).await;
@@ -321,9 +320,26 @@ impl StopPoll {
     fn next(self, delay: std::time::Duration) -> std::time::Duration {
         match self {
             Self::Fixed => delay,
-            Self::Backoff => (delay * 2).min(STOP_POLL_MAX),
+            Self::Backoff => doubled_up_to(delay, STOP_POLL_MAX),
         }
     }
+}
+
+fn doubled_up_to(delay: std::time::Duration, cap: std::time::Duration) -> std::time::Duration {
+    (delay * 2).min(cap)
+}
+
+/// The first and the longest wait between `recorded_exec_status` reads. The
+/// status is usually recorded within milliseconds of the exit, so the first
+/// retries come quickly and only a slow daemon backs off to the cap.
+const STATUS_POLL_FIRST: std::time::Duration = std::time::Duration::from_millis(5);
+const STATUS_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The waits between `recorded_exec_status` reads, in order.
+fn status_poll_delays() -> impl Iterator<Item = std::time::Duration> {
+    std::iter::successors(Some(STATUS_POLL_FIRST), |delay| {
+        Some(doubled_up_to(*delay, STATUS_POLL_MAX))
+    })
 }
 
 const INTERACTIVE_STOP_POLL: StopPoll = StopPoll::Fixed;
@@ -938,6 +954,26 @@ impl BollardRuntime {
         })
     }
 
+    fn exec_interactive_with(
+        &self,
+        id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+        keys: KeyHandling,
+    ) -> BoxFut<'_, i32> {
+        let id = id.to_string();
+        let cmd = cmd.to_vec();
+        let user = user.map(|u| u.to_string());
+        let workdir = workdir.map(|d| d.to_string());
+        let env = env_assignments(env);
+        Box::pin(async move {
+            self.exec_interactive_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env, keys)
+                .await
+        })
+    }
+
     async fn exec_interactive_impl(
         &self,
         id: &str,
@@ -945,23 +981,19 @@ impl BollardRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[String],
+        keys: KeyHandling,
     ) -> Result<i32, DevError> {
+        let streams = ExecStreams {
+            attach_stdin: true,
+            attach_stdout: true,
+            attach_stderr: true,
+            tty: true,
+        };
         let exec = self
             .client
             .create_exec(
                 id,
-                Self::create_exec_options(
-                    cmd,
-                    user,
-                    workdir,
-                    env,
-                    ExecStreams {
-                        attach_stdin: true,
-                        attach_stdout: true,
-                        attach_stderr: true,
-                        tty: true,
-                    },
-                ),
+                Self::create_exec_options(cmd, user, workdir, env, streams),
             )
             .await?;
 
@@ -975,11 +1007,6 @@ impl BollardRuntime {
         // instead of reporting a status for a session that never had one.
         let start = self.client.start_exec(&exec.id, None).await?;
         let (output, input) = Self::attached_streams(start)?;
-        let output = LogOutputStream {
-            inner: output,
-            buffer: bytes::BytesMut::new(),
-        };
-
         let peer = DockerSessionPeer {
             bollard: self,
             container: id.to_string(),
@@ -989,16 +1016,8 @@ impl BollardRuntime {
 
         let mut stdin = StdinReader::spawn()?;
         let mut host = HostTerminal::for_process(stdin.chunks())?;
-
-        // `relay_terminal` sends the initial resize itself and owns `input`,
-        // so dropping its future on either arm of this `select!` is what
-        // gives the container's shell its own EOF.
-        tokio::select! {
-            result = relay_terminal(&mut host, input, output, &peer) => {
-                result?;
-            }
-            () = self.wait_until_exec_stops(&exec.id, INTERACTIVE_STOP_POLL) => {}
-        }
+        self.relay_until_exec_stops(&mut host, input, output, &peer, keys)
+            .await?;
 
         let exit_code = self.recorded_exec_status(&exec.id).await?;
 
@@ -1006,7 +1025,33 @@ impl BollardRuntime {
         Ok(exit_code)
     }
 
-    /// The second `select!` arm in `exec_interactive_impl`: wakes the session
+    /// Relay the session until the relay ends or the exec stops, whichever
+    /// comes first.
+    async fn relay_until_exec_stops(
+        &self,
+        host: &mut HostTerminal<'_, tokio::io::Stdout>,
+        input: ExecInput,
+        output: ExecOutput,
+        peer: &DockerSessionPeer<'_>,
+        keys: KeyHandling,
+    ) -> Result<(), DevError> {
+        let output = LogOutputStream {
+            inner: output,
+            buffer: bytes::BytesMut::new(),
+        };
+        // `relay_terminal` sends the initial resize itself and owns `input`,
+        // so dropping its future on either arm of this `select!` is what
+        // gives the container's shell its own EOF.
+        tokio::select! {
+            result = relay_terminal(host, input, output, peer, keys) => {
+                result?;
+            }
+            () = self.wait_until_exec_stops(&peer.exec_id, INTERACTIVE_STOP_POLL) => {}
+        }
+        Ok(())
+    }
+
+    /// The second `select!` arm in `relay_until_exec_stops`: wakes the session
     /// when the shell exits while docker keeps the stream open (stdin still
     /// attached). Distinct from `recorded_exec_status`'s bounded wait below,
     /// which is the final status read once the session is already over.
@@ -1034,19 +1079,20 @@ impl BollardRuntime {
     /// status, so neither a transport failure nor a status docker never
     /// recorded may pass for success.
     async fn recorded_exec_status(&self, exec_id: &str) -> Result<i32, DevError> {
-        let deadline = std::time::Instant::now() + EXEC_STATUS_BUDGET;
+        let deadline = tokio::time::Instant::now() + EXEC_STATUS_BUDGET;
+        let mut delays = status_poll_delays();
         loop {
             let info = self.client.inspect_exec(exec_id).await?;
             if let Some(code) = recorded_exit_code(info.running, info.exit_code) {
                 return Ok(code);
             }
-            if std::time::Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(DevError::Runtime(format!(
                     "the exec ended but docker reported no exit status for it within {}s",
                     EXEC_STATUS_BUDGET.as_secs()
                 )));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(delays.next().unwrap_or(STATUS_POLL_MAX)).await;
         }
     }
 
@@ -1144,47 +1190,47 @@ impl BollardRuntime {
         id: &str,
         cmd: &[String],
         user: Option<&str>,
+        workdir: Option<&str>,
         env: &[String],
         stdio: PipedStdio,
     ) -> Result<i32, DevError> {
+        let PipedStdio {
+            stdin,
+            mut stdout,
+            mut stderr,
+            kill_on_output_failure: _,
+        } = stdio;
+        let streams = ExecStreams {
+            attach_stdin: stdin.is_some(),
+            attach_stdout: true,
+            attach_stderr: true,
+            tty: false,
+        };
         let exec = self
             .client
             .create_exec(
                 id,
-                Self::create_exec_options(
-                    cmd,
-                    user,
-                    None,
-                    env,
-                    ExecStreams {
-                        attach_stdin: true,
-                        attach_stdout: true,
-                        attach_stderr: true,
-                        tty: false,
-                    },
-                ),
+                Self::create_exec_options(cmd, user, workdir, env, streams),
             )
             .await?;
         let start = self.client.start_exec(&exec.id, None).await?;
         let (output, input) = Self::attached_streams(start)?;
 
-        let PipedStdio {
-            stdin,
-            mut stdout,
-            mut stderr,
-        } = stdio;
-        let pump = tokio::spawn(forward_stdin(stdin, input));
+        let pump = stdin.map(|stdin| tokio::spawn(forward_stdin(stdin, input)));
         let attended = self
             .attend_piped_exec(&exec.id, output, &mut stdout, &mut stderr)
             .await;
         // The caller's stdin may never end, so the pump is dropped, not awaited.
-        pump.abort();
+        if let Some(pump) = pump {
+            pump.abort();
+        }
         attended?;
 
         self.recorded_exec_status(&exec.id).await
     }
 
-    /// Relay the exec's output until its stream ends or the process stops.
+    /// Relay the exec's output until its stream ends or the process stops. A
+    /// failed relay ends it at once, without waiting for the process.
     async fn attend_piped_exec(
         &self,
         exec_id: &str,
@@ -1363,15 +1409,17 @@ impl ContainerRuntime for BollardRuntime {
         id: &str,
         cmd: &[String],
         user: Option<&str>,
+        workdir: Option<&str>,
         env: &[(String, SecretValue)],
         stdio: PipedStdio,
     ) -> BoxFut<'_, i32> {
         let id = id.to_string();
         let cmd = cmd.to_vec();
         let user = user.map(str::to_string);
+        let workdir = workdir.map(str::to_string);
         let env = env_assignments(env);
         Box::pin(async move {
-            self.exec_piped_impl(&id, &cmd, user.as_deref(), &env, stdio)
+            self.exec_piped_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env, stdio)
                 .await
         })
     }
@@ -1456,15 +1504,18 @@ impl ContainerRuntime for BollardRuntime {
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
     ) -> BoxFut<'_, i32> {
-        let id = id.to_string();
-        let cmd = cmd.to_vec();
-        let user = user.map(|u| u.to_string());
-        let workdir = workdir.map(|d| d.to_string());
-        let env = env_assignments(env);
-        Box::pin(async move {
-            self.exec_interactive_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env)
-                .await
-        })
+        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Rewrite)
+    }
+
+    fn exec_interactive_raw(
+        &self,
+        id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+    ) -> BoxFut<'_, i32> {
+        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Raw)
     }
 
     fn inspect_container(&self, id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -1562,10 +1613,11 @@ impl ContainerRuntime for DockerRuntime {
         id: &str,
         cmd: &[String],
         user: Option<&str>,
+        workdir: Option<&str>,
         env: &[(String, SecretValue)],
         stdio: PipedStdio,
     ) -> BoxFut<'_, i32> {
-        self.0.exec_piped(id, cmd, user, env, stdio)
+        self.0.exec_piped(id, cmd, user, workdir, env, stdio)
     }
 
     fn container_env(&self, id: &str) -> BoxFut<'_, Vec<String>> {
@@ -1629,6 +1681,17 @@ impl ContainerRuntime for DockerRuntime {
         env: &[(String, SecretValue)],
     ) -> BoxFut<'_, i32> {
         self.0.exec_interactive(id, cmd, user, workdir, env)
+    }
+
+    fn exec_interactive_raw(
+        &self,
+        id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+    ) -> BoxFut<'_, i32> {
+        self.0.exec_interactive_raw(id, cmd, user, workdir, env)
     }
 
     fn inspect_container(&self, id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -2310,11 +2373,12 @@ mod tests {
     async fn run_piped(
         runtime: &dyn ContainerRuntime,
         user: Option<&str>,
-        stdin: Stdin,
+        workdir: Option<&str>,
+        stdin: Option<Stdin>,
     ) -> (Result<i32, DevError>, Vec<u8>, Vec<u8>) {
         let cmd = vec!["sshd".to_string(), "-i".to_string()];
         run_captured_piped(std::time::Duration::from_secs(20), stdin, |stdio| {
-            runtime.exec_piped("c1", &cmd, user, &[], stdio)
+            runtime.exec_piped("c1", &cmd, user, workdir, &[], stdio)
         })
         .await
     }
@@ -2344,6 +2408,15 @@ mod tests {
     #[test]
     fn the_interactive_stop_poll_stays_at_100ms() {
         assert_eq!(stop_poll_schedule(INTERACTIVE_STOP_POLL), [100; 7]);
+    }
+
+    #[test]
+    fn the_exit_status_poll_starts_at_5ms_and_backs_off_to_50ms() {
+        let schedule: Vec<u64> = status_poll_delays()
+            .take(7)
+            .map(|d| d.as_millis() as u64)
+            .collect();
+        assert_eq!(schedule, [5, 10, 20, 40, 50, 50, 50]);
     }
 
     #[tokio::test]
@@ -2394,10 +2467,11 @@ mod tests {
         let runtime = docker_over(&daemon);
 
         let (result, stdout, stderr) =
-            run_piped(&runtime, Some("vscode"), Box::new(&b"ping"[..])).await;
+            run_piped(&runtime, Some("vscode"), None, Some(Box::new(&b"ping"[..]))).await;
 
         let body = daemon.create_body();
         assert_eq!(body["User"], "vscode");
+        assert!(body["WorkingDir"].is_null());
         assert_eq!(body["AttachStdin"], true);
         assert_eq!(body["AttachStdout"], true);
         assert_eq!(body["AttachStderr"], true);
@@ -2410,6 +2484,105 @@ mod tests {
         assert_eq!(result.unwrap(), 3);
     }
 
+    /// `dev exec -- yes | head -1`: the reader going away ends the exec at
+    /// once, as the error `dev exec` ends on as SIGPIPE would, even though the
+    /// process itself would run forever.
+    #[tokio::test]
+    async fn a_piped_exec_whose_reader_went_away_ends_without_waiting_for_the_exit() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            stdout: b"y\n".to_vec(),
+            never_exits: true,
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+        let (stdout, reader) = crate::runtime::fake_daemon::capture();
+        drop(reader);
+        let stdio = PipedStdio {
+            stdin: None,
+            stdout,
+            stderr: Box::new(tokio::io::sink()),
+            kill_on_output_failure: false,
+        };
+        let cmd = vec!["yes".to_string()];
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            runtime.exec_piped("c1", &cmd, None, None, &[], stdio),
+        )
+        .await
+        .expect("a piped exec must finish instead of hanging");
+
+        assert!(
+            matches!(&result, Err(DevError::HostOutputClosed(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A host stderr nobody reads is not a reason to end the command: its
+    /// output is dropped and the status still reported.
+    #[tokio::test]
+    async fn a_piped_exec_whose_stderr_reader_went_away_still_reports_the_exit_code() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            stdout: b"out".to_vec(),
+            stderr: b"err".to_vec(),
+            exit_code: 3,
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+        let (stdout, stdout_seen) = crate::runtime::fake_daemon::capture();
+        let (stderr, stderr_reader) = crate::runtime::fake_daemon::capture();
+        drop(stderr_reader);
+        let stdio = PipedStdio {
+            stdin: None,
+            stdout,
+            stderr,
+            kill_on_output_failure: false,
+        };
+        let cmd = vec!["sh".to_string()];
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            runtime.exec_piped("c1", &cmd, None, None, &[], stdio),
+        )
+        .await
+        .expect("a piped exec must finish instead of hanging");
+
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(
+            crate::runtime::fake_daemon::read_captured(stdout_seen).await,
+            b"out"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_piped_exec_runs_in_the_requested_working_directory() {
+        let daemon = ScriptedExecDaemon::start(ExecScript::default());
+        let runtime = docker_over(&daemon);
+
+        let (result, _, _) = run_piped(&runtime, None, Some("/workspaces/demo"), None).await;
+
+        result.unwrap();
+        assert_eq!(daemon.create_body()["WorkingDir"], "/workspaces/demo");
+    }
+
+    /// Without stdin the exec attaches none, so the process reads EOF at once
+    /// and no pump runs.
+    #[tokio::test]
+    async fn a_piped_exec_without_stdin_attaches_none() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            stdout: b"done".to_vec(),
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+
+        let (result, stdout, _) = run_piped(&runtime, None, None, None).await;
+
+        assert_eq!(daemon.create_body()["AttachStdin"], false);
+        assert_eq!(daemon.create_body()["AttachStdout"], true);
+        assert_eq!(stdout, b"done");
+        assert_eq!(result.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn a_piped_exec_does_not_wait_for_the_callers_stdin() {
         let daemon = ScriptedExecDaemon::start(ExecScript {
@@ -2420,7 +2593,7 @@ mod tests {
         let runtime = docker_over(&daemon);
         let (never_ends, _held_open) = tokio::io::duplex(64);
 
-        let (result, stdout, _) = run_piped(&runtime, None, Box::new(never_ends)).await;
+        let (result, stdout, _) = run_piped(&runtime, None, None, Some(Box::new(never_ends))).await;
 
         assert_eq!(stdout, b"done");
         assert_eq!(result.unwrap(), 7);
@@ -2437,7 +2610,7 @@ mod tests {
         let runtime = docker_over(&daemon);
         let (never_ends, _held_open) = tokio::io::duplex(64);
 
-        let (result, stdout, _) = run_piped(&runtime, None, Box::new(never_ends)).await;
+        let (result, stdout, _) = run_piped(&runtime, None, None, Some(Box::new(never_ends))).await;
 
         assert_eq!(result.unwrap(), 0);
         assert!(
@@ -2479,8 +2652,8 @@ mod tests {
             let runtime = &runtime;
             let container = container.clone();
             async move {
-                run_captured_piped(std::time::Duration::from_secs(10), stdin, |stdio| {
-                    runtime.exec_piped(&container, &cmd, None, &[], stdio)
+                run_captured_piped(std::time::Duration::from_secs(10), Some(stdin), |stdio| {
+                    runtime.exec_piped(&container, &cmd, None, None, &[], stdio)
                 })
                 .await
             }
