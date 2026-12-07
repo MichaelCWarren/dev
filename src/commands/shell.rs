@@ -6,6 +6,7 @@ use crate::commands::exec::session_secrets;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
+use crate::devcontainer::variables::default_container_workspace_folder;
 use crate::runtime::{
     ContainerInfo, ContainerRuntime, detect_runtime, find_running_container, resolve_remote_user,
 };
@@ -141,7 +142,7 @@ fn resolve_workdir(
 ) -> anyhow::Result<String> {
     match config {
         Some(config) => Ok(config.workspace_folder_path(workspace, user)?),
-        None => Ok(format!("/workspaces/{}", workspace_folder_name(workspace))),
+        None => Ok(default_container_workspace_folder(workspace)),
     }
 }
 
@@ -879,6 +880,33 @@ mod tests {
             &DevHome::at(workspace.join("dev-home")),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_committed_config_session_follows_the_base_workspace_folder_and_user() {
+        let (workspace, config_path) = workspace_with(None);
+        let base = DevHome::at(workspace.path().join("dev-home")).base_config();
+        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+        std::fs::write(
+            base,
+            r#"{"workspaceFolder": "${localWorkspaceFolder}", "remoteUser": "vscode"}"#,
+        )
+        .unwrap();
+        let runtime = ShellFakeRuntime::running_for(workspace.path(), &config_path);
+
+        open_session(workspace.path(), &runtime, &FakeProvider::recording())
+            .await
+            .expect("dev shell should open a session");
+
+        let folder = workspace.path().to_string_lossy().into_owned();
+        let session = &runtime.sessions()[0];
+        assert_eq!(session.2.as_deref(), Some(folder.as_str()));
+        assert_eq!(session.1.as_deref(), Some("vscode"));
+        assert!(
+            session.0[2].contains(&format!("cd '{folder}'")),
+            "{:?}",
+            session.0
+        );
     }
 
     #[tokio::test]

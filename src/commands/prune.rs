@@ -171,7 +171,7 @@ async fn keep_set(
     current.insert(uid_image_tag(folder_image, folder_image));
 
     for include_base in [true, false] {
-        let config =
+        let (_, config) =
             effective_config_in(dev_home, workspace, runtime.runtime_name(), include_base)
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -550,7 +550,8 @@ mod tests {
             std::fs::write(config_dir.join("devcontainer.json"), config_json).unwrap();
 
             let folder_image = container_name(workspace.path());
-            let config = effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
+            let (_, config) =
+                effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
             let features = features_for(&config, &dev_home);
             assert_eq!(
                 features
@@ -594,7 +595,7 @@ mod tests {
         std::fs::write(config_dir.join("devcontainer.json"), config_json).unwrap();
 
         let folder_image = container_name(workspace.path());
-        let config = effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
+        let (_, config) = effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
         let features = features_for(&config, &dev_home);
         assert!(
             features
@@ -632,8 +633,10 @@ mod tests {
         std::fs::write(config_dir.join("devcontainer.json"), config_json).unwrap();
 
         let folder_image = container_name(workspace.path());
-        let with_base = effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
-        let without_base = effective_config_in(&dev_home, workspace.path(), "fake", false).unwrap();
+        let (_, with_base) =
+            effective_config_in(&dev_home, workspace.path(), "fake", true).unwrap();
+        let (_, without_base) =
+            effective_config_in(&dev_home, workspace.path(), "fake", false).unwrap();
         let tag_with = feature_image_tag(
             &folder_image,
             &with_base,

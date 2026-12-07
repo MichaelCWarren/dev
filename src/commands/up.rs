@@ -25,9 +25,9 @@ use crate::devcontainer::secrets::{
 };
 use crate::devcontainer::uid;
 use crate::devcontainer::{
-    DevcontainerConfig, HookTarget, Recipe, download_features, merge_feature_capabilities,
-    resolve_features_in, run_create_hooks, run_start_hooks, stage_feature_context,
-    substitute_variables, substitute_variables_with_user,
+    DevcontainerConfig, HookTarget, Recipe, VariableContext, download_features,
+    merge_feature_capabilities, resolve_features_in, run_create_hooks, run_start_hooks,
+    stage_feature_context,
 };
 use crate::error::DevError;
 use crate::runtime::{
@@ -37,7 +37,7 @@ use crate::runtime::{
 use crate::util::naming::workspace_hash;
 use crate::util::paths::DevHome;
 use crate::util::workspace::find_config_source_in;
-use crate::util::{ConfigSource, container_name, workspace_folder_name, workspace_labels};
+use crate::util::{ConfigSource, container_name, workspace_labels};
 
 /// A `dev up` finishing under this looks instant enough that a notification
 /// would just be noise; every already-running and cache-hit run stays quiet.
@@ -439,14 +439,16 @@ pub(crate) async fn run_with_runtime_with_providers(
     // that already happened.
     //
     // This intentionally uses config/default-user substitution here, before
-    // image inspection. User-dependent HOME expansion can therefore differ
-    // from the later mount/workspace substitution that uses image metadata.
+    // image inspection. User-dependent HOME expansion, the container
+    // workspace folder included, can therefore differ from the later
+    // substitution that uses image metadata.
+    let run_args_vars = config.variable_context(workspace, config.remote_user.as_deref());
     let run_args: Vec<String> = config
         .run_args
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .map(|s| substitute_variables_with_user(s, workspace, config.remote_user.as_deref()))
+        .map(|s| run_args_vars.substitute(s))
         .collect();
     let resolved_run_args = crate::devcontainer::run_args::resolve_run_args(&run_args, workspace)?;
     reject_run_args_unsupported_by_runtime(runtime.runtime_name(), &resolved_run_args)?;
@@ -725,19 +727,15 @@ pub(crate) async fn run_with_runtime_with_providers(
     // go to the in-container store and the hooks.
     let resolved_secrets = resolve_create_and_up_secrets(&secrets, providers).await?;
 
-    // Substitute devcontainer variables in env values
-    let mut env = HashMap::new();
-    env.insert("REMOTE_CONTAINERS".to_string(), "true".to_string());
-    if let Some(ref container_env) = config.container_env {
-        for (k, v) in container_env {
-            env.insert(k.clone(), substitute_variables(v, workspace));
-        }
-    }
-    if let Some(ref remote_env) = config.remote_env {
-        for (k, v) in remote_env {
-            env.insert(k.clone(), substitute_variables(v, workspace));
-        }
-    }
+    let effective_user =
+        resolve_remote_user(runtime, &final_image, config.remote_user.as_deref()).await?;
+    let remote_user = effective_user.as_deref();
+    let workspace_folder = config.container_workspace_folder(workspace, remote_user);
+    // The env values' other variables keep seeing no user.
+    let mut env = devcontainer_env(
+        &config,
+        &VariableContext::new(workspace, None, workspace_folder.clone()),
+    );
     // `--secrets-file` sits in the `remoteEnv` tier, so a `runArgs` env entry and
     // a resolved `secrets.json` secret both still outrank it.
     apply_secrets_to_env(
@@ -765,11 +763,6 @@ pub(crate) async fn run_with_runtime_with_providers(
 
     let ports: Vec<PortMapping> = config.forward_ports.clone().unwrap_or_default();
     let caddy_host_ports = caddy_ports_from_config(&config);
-
-    // Resolve the effective remote user from config or image metadata.
-    let effective_user =
-        resolve_remote_user(runtime, &final_image, config.remote_user.as_deref()).await?;
-    let remote_user = effective_user.as_deref();
 
     // Optionally build a UID-remapping layer to match host UID/GID.
     let final_image = if uid::should_remap_uid(
@@ -799,11 +792,11 @@ pub(crate) async fn run_with_runtime_with_providers(
     // entries win when targets collide (see `dedupe_mounts_by_target`), so a
     // project mount overrides a feature's target instead of the runtime
     // rejecting the duplicate.
-    let mut mount_strings = feature_mount_strings(&ordered_features, workspace, remote_user);
+    let workspace_vars = config.variable_context(workspace, remote_user);
+    let mut mount_strings = feature_mount_strings(&ordered_features, &workspace_vars);
     mount_strings.extend(substitute_mounts(
         config.mounts.as_deref().unwrap_or(&[]),
-        workspace,
-        remote_user,
+        &workspace_vars,
     ));
     let mut all_mounts = parse_mounts(&mount_strings)?;
 
@@ -812,7 +805,7 @@ pub(crate) async fn run_with_runtime_with_providers(
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .map(|s| substitute_variables_with_user(s, workspace, remote_user))
+        .map(|s| workspace_vars.substitute(s))
         .collect();
     all_mounts.extend(
         parse_volumes(&volume_strings)
@@ -836,8 +829,6 @@ pub(crate) async fn run_with_runtime_with_providers(
         &mut env,
         resolved_secrets.create.iter().map(|(k, v)| (k.as_str(), v)),
     );
-
-    let workspace_folder = config.workspace_folder_path(workspace, remote_user)?;
 
     let container_config = ContainerConfig {
         image: final_image,
@@ -2325,34 +2316,7 @@ async fn run_compose(
     let folder_image = container_name(workspace);
     let runtime_name = runtime.runtime_name();
 
-    // Workspace-related env vars for Docker Compose variable interpolation.
-    // Compose files use ${localWorkspaceFolder}, ${localWorkspaceFolderBasename},
-    // etc. in volume paths and other settings. These must be set as process env
-    // vars so `docker compose` resolves them when parsing the compose file.
-    let folder_name = workspace_folder_name(workspace);
-    let workspace_source = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let workspace_target = substitute_variables(
-        config
-            .workspace_folder
-            .as_deref()
-            .unwrap_or(&format!("/workspaces/{folder_name}")),
-        workspace,
-    );
-    let mut compose_env = HashMap::new();
-    compose_env.insert(
-        "localWorkspaceFolder".to_string(),
-        workspace_source.to_string_lossy().to_string(),
-    );
-    compose_env.insert(
-        "localWorkspaceFolderBasename".to_string(),
-        folder_name.clone(),
-    );
-    compose_env.insert(
-        "containerWorkspaceFolder".to_string(),
-        workspace_target.clone(),
-    );
+    let build_env = config.compose_build_env(workspace);
 
     // 1. initializeCommand
     if let Some(ref init_cmd) = config.initialize_command {
@@ -2369,7 +2333,7 @@ async fn run_compose(
         Some(service),
         no_cache,
         verbose,
-        &compose_env,
+        &build_env,
     )
     .await?;
 
@@ -2380,7 +2344,7 @@ async fn run_compose(
         devcontainer_dir,
         &project_name,
         service,
-        &compose_env,
+        &build_env,
     )
     .await?;
     if verbose {
@@ -2501,41 +2465,7 @@ async fn run_compose(
     };
 
     // 7. Variable substitution on env, mounts, volumes.
-    let mut env = HashMap::new();
-    env.insert("REMOTE_CONTAINERS".to_string(), "true".to_string());
-    if let Some(ref container_env) = config.container_env {
-        for (k, v) in container_env {
-            env.insert(
-                k.clone(),
-                substitute_variables_with_user(v, workspace, remote_user),
-            );
-        }
-    }
-    if let Some(ref remote_env) = config.remote_env {
-        for (k, v) in remote_env {
-            env.insert(
-                k.clone(),
-                substitute_variables_with_user(v, workspace, remote_user),
-            );
-        }
-    }
-
-    let mut mounts = feature_mount_strings(&ordered_features, workspace, remote_user);
-    mounts.extend(substitute_mounts(
-        config.mounts.as_deref().unwrap_or(&[]),
-        workspace,
-        remote_user,
-    ));
-
-    let volume_strings: Vec<String> = config
-        .volumes
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|s| substitute_variables_with_user(s, workspace, remote_user))
-        .collect();
-
-    let (mounts, volume_strings) = dedupe_mount_strings(mounts, volume_strings)?;
+    let substituted = compose_substitutions(config, workspace, remote_user, &ordered_features)?;
 
     let ports: Vec<PortMapping> = config.forward_ports.clone().unwrap_or_default();
     let caddy_host_ports_compose = caddy_ports_from_config(config);
@@ -2548,9 +2478,9 @@ async fn run_compose(
     let override_content = crate::runtime::compose::generate_compose_override(
         service,
         &labels_list,
-        &env,
-        &mounts,
-        &volume_strings,
+        &substituted.env,
+        &substituted.mounts,
+        &substituted.volumes,
         &ports,
         image_override,
         &caps,
@@ -2611,7 +2541,7 @@ async fn run_compose(
         &up_file_refs,
         devcontainer_dir,
         &project_name,
-        &compose_env,
+        &substituted.compose_env,
         verbose,
         rebuild,
     )
@@ -2654,6 +2584,43 @@ async fn run_compose(
         caddy_ports: &caddy_host_ports_compose,
     };
     set_up_compose_container(&setup, owed, pill, warnings_out).await
+}
+
+/// What `run_compose` hands Compose once the remote user is known. Every
+/// field resolves `${containerWorkspaceFolder}` to the same folder.
+struct ComposeSubstitutions {
+    env: HashMap<String, String>,
+    compose_env: HashMap<String, String>,
+    mounts: Vec<String>,
+    volumes: Vec<String>,
+}
+
+fn compose_substitutions(
+    config: &DevcontainerConfig,
+    workspace: &Path,
+    remote_user: Option<&str>,
+    features: &[ResolvedFeature],
+) -> anyhow::Result<ComposeSubstitutions> {
+    let vars = config.variable_context(workspace, remote_user);
+    let mut mounts = feature_mount_strings(features, &vars);
+    mounts.extend(substitute_mounts(
+        config.mounts.as_deref().unwrap_or(&[]),
+        &vars,
+    ));
+    let volumes: Vec<String> = config
+        .volumes
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| vars.substitute(s))
+        .collect();
+    let (mounts, volumes) = dedupe_mount_strings(mounts, volumes)?;
+    Ok(ComposeSubstitutions {
+        env: devcontainer_env(config, &vars),
+        compose_env: config.compose_env(workspace, remote_user),
+        mounts,
+        volumes,
+    })
 }
 
 /// What [`set_up_compose_container`] needs from `run_compose`.
@@ -2856,17 +2823,13 @@ fn begin_hook_log(dev_home: &DevHome, workspace: &Path, run_kind: &str) -> Optio
 /// is deserialized into a `MountSpec` and substituted exactly like config
 /// mounts, so `${devcontainerId}` volume names resolve. Malformed entries are
 /// skipped with a warning, mirroring `substitute_mounts`.
-fn feature_mount_strings(
-    features: &[ResolvedFeature],
-    workspace: &Path,
-    remote_user: Option<&str>,
-) -> Vec<String> {
+fn feature_mount_strings(features: &[ResolvedFeature], vars: &VariableContext) -> Vec<String> {
     let mut out = Vec::new();
     for feature in features {
         for raw in &feature.mounts {
             let emitted = serde_json::from_value::<MountSpec>(raw.clone())
                 .ok()
-                .and_then(|spec| spec.substitute_and_emit(workspace, remote_user));
+                .and_then(|spec| spec.substitute_and_emit(vars));
             match emitted {
                 Some(mount) => out.push(mount),
                 None => eprintln!(
@@ -2889,14 +2852,10 @@ fn feature_entrypoints(features: &[ResolvedFeature]) -> Vec<String> {
         .collect()
 }
 
-fn substitute_mounts(
-    mounts: &[MountSpec],
-    workspace: &Path,
-    remote_user: Option<&str>,
-) -> Vec<String> {
+fn substitute_mounts(mounts: &[MountSpec], vars: &VariableContext) -> Vec<String> {
     let mut out = Vec::new();
     for m in mounts {
-        if let Some(emitted) = m.substitute_and_emit(workspace, remote_user) {
+        if let Some(emitted) = m.substitute_and_emit(vars) {
             out.push(emitted);
         } else {
             eprintln!("Warning: mount entry is missing source or target; skipping: {m:?}");
@@ -3018,6 +2977,24 @@ fn parse_single_mount(s: &str) -> anyhow::Result<Option<ParsedMount>> {
     }
 }
 
+/// `REMOTE_CONTAINERS` plus the config's `containerEnv` then `remoteEnv`,
+/// variables expanded; `remoteEnv` wins a clash.
+fn devcontainer_env(
+    config: &DevcontainerConfig,
+    vars: &VariableContext,
+) -> HashMap<String, String> {
+    let mut env = HashMap::from([("REMOTE_CONTAINERS".to_string(), "true".to_string())]);
+    for map in [&config.container_env, &config.remote_env]
+        .into_iter()
+        .flatten()
+    {
+        for (k, v) in map {
+            env.insert(k.clone(), vars.substitute(v));
+        }
+    }
+    env
+}
+
 /// The host paths a container binds: the workspace itself, then the
 /// project's own `mounts` entries after variable substitution. `dev status`'s
 /// Colima mount-scope warning reuses this rather than a second parse that
@@ -3029,15 +3006,12 @@ pub(crate) fn configured_bind_sources(
     workspace: &Path,
     remote_user: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mount_strings = substitute_mounts(
-        config.mounts.as_deref().unwrap_or(&[]),
-        workspace,
-        remote_user,
-    );
     // The workspace is bound whether or not the project declares a
     // `workspaceMount`: the container config above takes only the target
     // from that entry and the source from the workspace path.
     let mut sources = vec![normalize_bind_source(workspace, workspace)];
+    let vars = config.variable_context(workspace, remote_user);
+    let mount_strings = substitute_mounts(config.mounts.as_deref().unwrap_or(&[]), &vars);
     sources.extend(
         parse_mounts(&mount_strings)
             .unwrap_or_default()
@@ -3206,6 +3180,7 @@ mod tests {
     };
     use crate::cmux::{BUILD_KEY, Cmux};
     use crate::devcontainer::HookTarget;
+    use crate::devcontainer::VariableContext;
     use crate::devcontainer::config::{DevcontainerConfig, MountObject, MountSpec};
     use crate::devcontainer::effective::load_effective_config_value;
     use crate::devcontainer::features::MergedCapabilities;
@@ -4178,7 +4153,7 @@ mod tests {
                 ..Default::default()
             }),
         ];
-        let strings = substitute_mounts(&specs, ws, None);
+        let strings = substitute_mounts(&specs, &VariableContext::with_default_folder(ws, None));
         let mounts = parse_mounts(&strings).unwrap();
         assert_eq!(mounts.len(), 2, "volume-type mounts must not be dropped");
         let v0 = expect_volume(mounts[0].clone());
@@ -4203,7 +4178,7 @@ mod tests {
             }),
             MountSpec::Plain("/host:/container".to_string()),
         ];
-        let strings = substitute_mounts(&specs, ws, None);
+        let strings = substitute_mounts(&specs, &VariableContext::with_default_folder(ws, None));
         let mounts = parse_mounts(&strings).unwrap();
         assert_eq!(mounts.len(), 1);
         assert_eq!(expect_bind(mounts[0].clone()).target, "/container");
@@ -5932,6 +5907,255 @@ mod tests {
                 std::path::PathBuf::from("/Users/elsewhere/keys"),
                 std::path::PathBuf::from("/Users/someone/code/project/certs"),
             ]
+        );
+    }
+
+    #[test]
+    fn configured_bind_sources_follow_the_container_workspace_folder() {
+        let workspace = Path::new("/Users/someone/code/project");
+        let config: DevcontainerConfig = serde_json::from_str(
+            r#"{"image":"ubuntu:24.04","workspaceFolder":"${localWorkspaceFolder}","mounts":[
+                "source=${containerWorkspaceFolder}/certs,target=/certs,type=bind"
+            ]}"#,
+        )
+        .unwrap();
+
+        let sources = super::configured_bind_sources(&config, workspace, None);
+
+        assert!(
+            sources.contains(&std::path::PathBuf::from(
+                "/Users/someone/code/project/certs"
+            )),
+            "{sources:?}"
+        );
+    }
+
+    const CONTAINER_WORKSPACE_FOLDER_PROJECT: &str = r#"{
+        "image": "ubuntu:24.04",
+        "containerEnv": {"T3CODE_HOME": "${containerWorkspaceFolder}/.t3"},
+        "mounts": ["source=deps-vol,target=${containerWorkspaceFolder}/node_modules,type=volume"],
+        "volumes": ["cache-vol:${containerWorkspaceFolder}/.cache"]
+    }"#;
+
+    async fn up_with_base_workspace_folder(project: &str) -> (UpFakeRuntime, TempDir) {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, project);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        fs::create_dir_all(dev_home.base_config().parent().unwrap()).unwrap();
+        fs::write(
+            dev_home.base_config(),
+            r#"{"workspaceFolder":"${localWorkspaceFolder}"}"#,
+        )
+        .unwrap();
+        let rt = UpFakeRuntime::ok();
+        run_up_with_base(&rt, &workspace, &dev_home, false)
+            .await
+            .expect("up should succeed with a cooperating fake runtime");
+        (rt, workspace)
+    }
+
+    #[tokio::test]
+    async fn base_workspace_folder_moves_container_workspace_folder_uses_to_the_host_path() {
+        let (rt, workspace) =
+            up_with_base_workspace_folder(CONTAINER_WORKSPACE_FOLDER_PROJECT).await;
+        let ws = workspace.path().to_string_lossy().into_owned();
+
+        let created = rt.created_config();
+        assert_eq!(created.workspace_folder.as_deref(), Some(ws.as_str()));
+        assert_eq!(created.env["T3CODE_HOME"], format!("{ws}/.t3"));
+        let mut targets: Vec<String> = created.volumes.iter().map(|v| v.target.clone()).collect();
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec![format!("{ws}/.cache"), format!("{ws}/node_modules")]
+        );
+    }
+
+    #[tokio::test]
+    async fn project_workspace_folder_beats_the_base_for_container_workspace_folder() {
+        let (rt, _workspace) = up_with_base_workspace_folder(
+            r#"{
+                "image": "ubuntu:24.04",
+                "workspaceFolder": "/srv/proj",
+                "containerEnv": {"T3CODE_HOME": "${containerWorkspaceFolder}/.t3"}
+            }"#,
+        )
+        .await;
+
+        let created = rt.created_config();
+        assert_eq!(created.workspace_folder.as_deref(), Some("/srv/proj"));
+        assert_eq!(created.env["T3CODE_HOME"], "/srv/proj/.t3");
+    }
+
+    #[tokio::test]
+    async fn container_workspace_folder_defaults_without_a_workspace_folder() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, CONTAINER_WORKSPACE_FOLDER_PROJECT);
+        let rt = UpFakeRuntime::ok();
+        run_up_with_fake(&rt, &workspace)
+            .await
+            .expect("up should succeed with a cooperating fake runtime");
+
+        let name = workspace.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            rt.created_config().env["T3CODE_HOME"],
+            format!("/workspaces/{name}/.t3")
+        );
+    }
+
+    /// A user-dependent `workspaceFolder` with no `remoteUser` declared.
+    const HOME_WORKSPACE_FOLDER_FIELDS: &str = r#""workspaceFolder": "${containerEnv:HOME}/src",
+        "containerEnv": {
+            "T3CODE_HOME": "${containerWorkspaceFolder}/.t3",
+            "PLAIN_HOME": "${containerEnv:HOME}"
+        },
+        "mounts": ["source=deps-vol,target=${containerWorkspaceFolder}/node_modules,type=volume"]"#;
+
+    #[tokio::test]
+    async fn one_container_workspace_folder_serves_workdir_env_and_mounts() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(
+            &workspace,
+            &format!(
+                r#"{{"image": "ubuntu:24.04", "remoteUser": "vscode", {HOME_WORKSPACE_FOLDER_FIELDS}}}"#
+            ),
+        );
+        let rt = UpFakeRuntime::ok();
+        run_up_with_fake(&rt, &workspace)
+            .await
+            .expect("up should succeed with a cooperating fake runtime");
+
+        let created = rt.created_config();
+        assert_eq!(
+            created.workspace_folder.as_deref(),
+            Some("/home/vscode/src")
+        );
+        assert_eq!(created.env["T3CODE_HOME"], "/home/vscode/src/.t3");
+        assert_eq!(
+            created.env["PLAIN_HOME"], "/root",
+            "env values other than the folder still substitute with no user"
+        );
+        let targets: Vec<&str> = created.volumes.iter().map(|v| v.target.as_str()).collect();
+        assert_eq!(targets, vec!["/home/vscode/src/node_modules"]);
+    }
+
+    const RUN_ARGS_FOLDER: &str =
+        r#""runArgs": ["--env=RUN_ARGS_FOLDER=${containerWorkspaceFolder}"],"#;
+
+    #[tokio::test]
+    async fn run_args_see_the_workdir_folder_when_remote_user_is_declared() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(
+            &workspace,
+            &format!(
+                r#"{{"image": "ubuntu:24.04", "remoteUser": "vscode", {RUN_ARGS_FOLDER}
+                    {HOME_WORKSPACE_FOLDER_FIELDS}}}"#
+            ),
+        );
+        let rt = UpFakeRuntime::ok().with_image_user("root");
+        run_up_with_fake(&rt, &workspace)
+            .await
+            .expect("up should succeed with a cooperating fake runtime");
+
+        let created = rt.created_config();
+        assert_eq!(
+            created.workspace_folder.as_deref(),
+            Some("/home/vscode/src")
+        );
+        assert_eq!(created.env["RUN_ARGS_FOLDER"], "/home/vscode/src");
+    }
+
+    /// runArgs are substituted before the image exists, so with no declared
+    /// user they resolve the folder for root. Everything after the image is
+    /// inspected follows the image's user, as `dev up` always did.
+    #[tokio::test]
+    async fn image_user_resolves_the_folder_for_everything_but_run_args() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(
+            &workspace,
+            &format!(
+                r#"{{"image": "ubuntu:24.04", {RUN_ARGS_FOLDER}
+                    {HOME_WORKSPACE_FOLDER_FIELDS}}}"#
+            ),
+        );
+        let rt = UpFakeRuntime::ok().with_image_user("vscode");
+        run_up_with_fake(&rt, &workspace)
+            .await
+            .expect("up should succeed with a cooperating fake runtime");
+
+        let created = rt.created_config();
+        assert_eq!(
+            created.workspace_folder.as_deref(),
+            Some("/home/vscode/src")
+        );
+        assert_eq!(created.env["T3CODE_HOME"], "/home/vscode/src/.t3");
+        assert_eq!(created.env["PLAIN_HOME"], "/root");
+        let targets: Vec<&str> = created.volumes.iter().map(|v| v.target.as_str()).collect();
+        assert_eq!(targets, vec!["/home/vscode/src/node_modules"]);
+        assert_eq!(created.env["RUN_ARGS_FOLDER"], "/root/src");
+    }
+
+    fn compose_config_with(fields: &str) -> DevcontainerConfig {
+        serde_json::from_str(&format!(
+            r#"{{"dockerComposeFile": "compose.yml", "service": "app", {fields}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// `compose up` and the fields it is handed resolve the folder for the
+    /// image's user; `compose build` runs before that user is known.
+    #[test]
+    fn compose_env_and_fields_share_one_container_workspace_folder() {
+        let config = compose_config_with(HOME_WORKSPACE_FOLDER_FIELDS);
+        let workspace = Path::new("/Users/someone/code/project");
+
+        let substituted =
+            super::compose_substitutions(&config, workspace, Some("vscode"), &[]).unwrap();
+
+        assert_eq!(
+            substituted.compose_env["containerWorkspaceFolder"],
+            "/home/vscode/src"
+        );
+        assert_eq!(substituted.env["T3CODE_HOME"], "/home/vscode/src/.t3");
+        assert_eq!(substituted.env["PLAIN_HOME"], "/home/vscode");
+        assert_eq!(
+            substituted.mounts,
+            vec!["source=deps-vol,target=/home/vscode/src/node_modules,type=volume".to_string()]
+        );
+        assert_eq!(
+            config.compose_build_env(workspace)["containerWorkspaceFolder"],
+            "/root/src"
+        );
+    }
+
+    #[test]
+    fn compose_build_env_resolves_the_folder_for_the_declared_user() {
+        let config = compose_config_with(&format!(
+            r#""remoteUser": "vscode", {HOME_WORKSPACE_FOLDER_FIELDS}"#
+        ));
+        let workspace = Path::new("/Users/someone/code/project");
+
+        assert_eq!(
+            config.compose_build_env(workspace)["containerWorkspaceFolder"],
+            "/home/vscode/src"
+        );
+    }
+
+    #[test]
+    fn compose_container_workspace_folder_ignores_workspace_mount() {
+        let config = compose_config_with(
+            r#""workspaceMount": "source=${localWorkspaceFolder},target=/src,type=bind",
+            "containerEnv": {"T3CODE_HOME": "${containerWorkspaceFolder}/.t3"}"#,
+        );
+        let workspace = Path::new("/Users/someone/code/project");
+
+        let substituted = super::compose_substitutions(&config, workspace, None, &[]).unwrap();
+
+        assert_eq!(substituted.env["T3CODE_HOME"], "/workspaces/project/.t3");
+        assert_eq!(
+            substituted.compose_env["containerWorkspaceFolder"],
+            "/workspaces/project"
         );
     }
 

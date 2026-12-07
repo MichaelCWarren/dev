@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -38,20 +38,20 @@ pub(crate) fn load_effective_config_in(
 
 /// Resolve the effective config for a workspace the same way `dev up`/`dev
 /// build` do, without writing any project state (no recipe materialization).
-/// Shared by read-only consumers (`dev prune`) so their view of "the current
-/// config" cannot drift from the commands that build images from it.
+/// Shared by read-only consumers (`dev prune`, `dev shell`) so their view of
+/// "the current config" cannot drift from the commands that build images from it.
+/// Returns the config's path alongside it.
 pub(crate) fn effective_config_in(
     dev_home: &crate::util::paths::DevHome,
     workspace: &Path,
     runtime_name: &str,
     include_base: bool,
-) -> anyhow::Result<DevcontainerConfig> {
+) -> anyhow::Result<(PathBuf, DevcontainerConfig)> {
     use crate::util::ConfigSource;
     match crate::util::workspace::find_config_source_in(dev_home, workspace)? {
         ConfigSource::Direct(path) => {
-            let (value, ids) =
-                load_effective_config_value(&path, include_base, &dev_home.base_config())?;
-            Ok(effective_config_from_parts(value, ids)?.config)
+            let effective = load_effective_config_in(dev_home, &path, include_base)?;
+            Ok((path, effective.config))
         }
         ConfigSource::Recipe(recipe_path) => {
             let recipe = super::Recipe::from_path(&recipe_path)?;
@@ -62,7 +62,8 @@ pub(crate) fn effective_config_in(
                 runtime_name,
                 include_base,
             )?;
-            Ok(effective_config_from_parts(composed.value, composed.base_feature_ids)?.config)
+            let config = effective_config_from_parts(composed.value, composed.base_feature_ids)?;
+            Ok((composed.config_path, config.config))
         }
     }
 }
@@ -168,16 +169,15 @@ pub(crate) fn load_effective_config_value_tracked(
 ) -> anyhow::Result<(Value, HashSet<String>, Vec<String>)> {
     let mut layers = Vec::new();
     let mut base_feature_ids = HashSet::new();
-    if include_base && base_config_path.is_file() {
-        let mut base = read_json_file(base_config_path)?;
-        reject_base_relay_key(&base, base_config_path)?;
-        if !base.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-            if let Some(base_dir) = base_config_path.parent() {
-                absolutize_config_paths(&mut base, base_dir);
-            }
-            base_feature_ids = declared_feature_ids(&base);
-            layers.push((LayerId::Base, base));
+    if include_base
+        && let Some(mut base) = read_base_layer(base_config_path)?
+        && !base.as_object().map(|o| o.is_empty()).unwrap_or(true)
+    {
+        if let Some(base_dir) = base_config_path.parent() {
+            absolutize_config_paths(&mut base, base_dir);
         }
+        base_feature_ids = declared_feature_ids(&base);
+        layers.push((LayerId::Base, base));
     }
 
     let project = read_json_file(config_path)?;
@@ -209,6 +209,28 @@ pub(crate) fn prune_reporting_dropped(
         .into_iter()
         .filter(|k| merged.get(k).is_none())
         .collect()
+}
+
+/// The base config read and checked the way every loader layers it, or
+/// `None` when there is no base file.
+pub(crate) fn read_base_layer(base_path: &Path) -> anyhow::Result<Option<Value>> {
+    if !base_path.is_file() {
+        return Ok(None);
+    }
+    let base = read_json_file(base_path)?;
+    reject_base_relay_key(&base, base_path)?;
+    Ok(Some(base))
+}
+
+/// Fails when the base config is broken on its own, before any merge: it does
+/// not parse, sets a key the base may not, or is not a valid config by itself.
+pub(crate) fn check_base_config(base_path: &Path) -> anyhow::Result<()> {
+    if let Some(base) = read_base_layer(base_path)? {
+        serde_json::from_value::<DevcontainerConfig>(base).map_err(|e| {
+            DevError::InvalidConfig(format!("Failed to parse {}: {e}", base_path.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// The base layer may permit the relay but never turn it on.
