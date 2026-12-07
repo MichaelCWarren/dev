@@ -226,7 +226,8 @@ Supported variables:
 | `${containerEnv:VAR}` / `${remoteEnv:VAR}` | expanded using the remote user |
 | `${localWorkspaceFolder}` | workspace path on the host |
 | `${localWorkspaceFolderBasename}` | basename of the workspace path |
-| `${containerWorkspaceFolder}` | workspace path inside the container |
+| `${containerWorkspaceFolder}` | the default container path `/workspaces/<basename>`; in `secrets.json` it does not follow `workspaceFolder` |
+| `${containerWorkspaceFolderBasename}` | basename of that default container path |
 
 Substitution reaches the reference body in **both** spellings — the shorthand
 string and the object form's `ref` — plus every **top-level string** provider

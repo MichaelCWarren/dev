@@ -8,13 +8,12 @@ use crate::devcontainer::effective::{
 use crate::devcontainer::features::{
     feature_image_tag, generate_feature_dockerfile_with_opts, order_features,
 };
-use crate::devcontainer::substitute_variables;
 use crate::devcontainer::uid;
 use crate::devcontainer::{Recipe, download_features, resolve_features_in, stage_feature_context};
 use crate::runtime::{detect_runtime, resolve_remote_user};
 use crate::util::paths::DevHome;
 use crate::util::workspace::find_config_source_in;
-use crate::util::{ConfigSource, container_name, workspace_folder_name};
+use crate::util::{ConfigSource, container_name};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -238,31 +237,7 @@ pub(crate) async fn run_with_runtime(
             .ok_or_else(|| anyhow::anyhow!("Docker Compose config must specify 'service'"))?;
         let project_name = container_name(workspace);
 
-        // Workspace env vars for Docker Compose variable interpolation.
-        let build_folder_name = workspace_folder_name(workspace);
-        let build_workspace_source = workspace
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.to_path_buf());
-        let build_workspace_target = substitute_variables(
-            config
-                .workspace_folder
-                .as_deref()
-                .unwrap_or(&format!("/workspaces/{build_folder_name}")),
-            workspace,
-        );
-        let mut compose_env = std::collections::HashMap::new();
-        compose_env.insert(
-            "localWorkspaceFolder".to_string(),
-            build_workspace_source.to_string_lossy().to_string(),
-        );
-        compose_env.insert(
-            "localWorkspaceFolderBasename".to_string(),
-            build_folder_name,
-        );
-        compose_env.insert(
-            "containerWorkspaceFolder".to_string(),
-            build_workspace_target,
-        );
+        let compose_env = config.compose_build_env(workspace);
 
         pill.phase("build: building compose services", BUILD_STYLE);
         eprintln!("Building compose services...");

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::devcontainer::variables::default_container_workspace_folder;
 use crate::runtime::{ContainerState, detect_runtime};
 use crate::util::paths::devcontainers_dir;
 use crate::util::{ConfigSource, find_config_source, workspace_folder_name, workspace_labels};
@@ -27,7 +28,6 @@ pub async fn run(
     let abs_path = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
-    let folder_name = workspace_folder_name(workspace);
 
     // Build the VS Code URI. When the config lives outside the workspace
     // (user-scoped), encode a JSON object with a configFile property so
@@ -47,7 +47,10 @@ pub async fn run(
         hex::encode(abs_path.to_string_lossy().as_bytes())
     };
 
-    let uri = format!("vscode-remote://dev-container+{hex}/workspaces/{folder_name}");
+    let uri = format!(
+        "vscode-remote://dev-container+{hex}{}",
+        default_container_workspace_folder(workspace)
+    );
 
     eprintln!("Opening VS Code attached to container...");
     let status = tokio::process::Command::new(binary)

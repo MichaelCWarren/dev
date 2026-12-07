@@ -3,8 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::default::Default;
 use std::path::Path;
 
-use super::jsonc::parse_jsonc;
-use super::variables::substitute_variables_with_user;
+use super::variables::{VariableContext, default_container_workspace_folder};
 use crate::error::DevError;
 use crate::runtime::PortMapping;
 
@@ -124,18 +123,12 @@ impl MountSpec {
     /// For string-form mounts this is just variable substitution. For object-form
     /// mounts it substitutes `source`/`target` fields and emits a long-form string.
     /// Returns the substituted string, or `None` if the object lacked `source`/`target`.
-    pub fn substitute_and_emit(
-        &self,
-        workspace: &std::path::Path,
-        remote_user: Option<&str>,
-    ) -> Option<String> {
+    pub fn substitute_and_emit(&self, vars: &VariableContext) -> Option<String> {
         match self {
-            MountSpec::Plain(s) => Some(substitute_variables_with_user(s, workspace, remote_user)),
+            MountSpec::Plain(s) => Some(vars.substitute(s)),
             MountSpec::Object(o) => {
-                let src =
-                    substitute_variables_with_user(o.source.as_deref()?, workspace, remote_user);
-                let tgt =
-                    substitute_variables_with_user(o.target.as_deref()?, workspace, remote_user);
+                let src = vars.substitute(o.source.as_deref()?);
+                let tgt = vars.substitute(o.target.as_deref()?);
                 let ty = o.r#type.as_deref().unwrap_or("bind");
                 let ro = o.readonly.unwrap_or(false);
                 Some(format!("source={src},target={tgt},type={ty},readonly={ro}"))
@@ -273,17 +266,6 @@ pub struct UsherSettings {
 }
 
 impl DevcontainerConfig {
-    /// Read and parse a devcontainer.json file (supports JSONC with comments).
-    pub fn from_path(path: &Path) -> Result<Self, DevError> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            DevError::InvalidConfig(format!("Failed to read {}: {e}", path.display()))
-        })?;
-
-        // Parse JSONC (supports comments and trailing commas).
-        let config: DevcontainerConfig = parse_jsonc(&raw)?;
-        Ok(config)
-    }
-
     /// Returns true if this config uses Docker Compose rather than image/Dockerfile.
     pub fn is_compose(&self) -> bool {
         self.docker_compose_file.is_some()
@@ -329,8 +311,7 @@ impl DevcontainerConfig {
     ///   2. `workspaceFolder`, if set
     ///   3. `/workspaces/{folder_name}` as a last-resort default
     ///
-    /// `remote_user` is used to resolve user-dependent variables like
-    /// `${containerEnv:HOME}` when a non-root `remoteUser` is configured.
+    /// `remote_user` resolves user-dependent variables like `${containerEnv:HOME}`.
     ///
     /// Only the `target=` segment of `workspaceMount` is consulted; `source=`,
     /// `type=`, and `readonly=` are ignored here because the source is the host
@@ -340,33 +321,93 @@ impl DevcontainerConfig {
         host: &Path,
         remote_user: Option<&str>,
     ) -> Result<String, DevError> {
-        let folder_name = host
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let default = format!("/workspaces/{folder_name}");
-
-        // Spec precedence: workspaceMount.target wins, then workspaceFolder, then default.
-        if let Some(mount) = &self.workspace_mount {
-            // Substitute variables first so e.g. ${localWorkspaceFolder} expands
-            // before we look for `target=`. Use the with_user variant so
-            // ${containerEnv:HOME} etc. reflect the effective remote user.
-            let expanded = substitute_variables_with_user(mount, host, remote_user);
-            if let Some(target) = parse_mount_target(&expanded) {
-                return Ok(target);
-            }
-            // Mount string was set but had no recognizable target= segment.
-            // Fall back to workspaceFolder, then to the default.
-        }
-
-        if let Some(folder) = &self.workspace_folder {
-            return Ok(substitute_variables_with_user(folder, host, remote_user));
-        }
-
-        Ok(default)
+        Ok(self
+            .declared_mount_target(host, remote_user)
+            .or_else(|| self.substituted_workspace_folder(host, remote_user))
+            .unwrap_or_else(|| default_container_workspace_folder(host)))
     }
 
-    /// Returns the directory commands run in inside the container.
+    /// The `target=` of `workspaceMount` after substitution, if it names one.
+    fn declared_mount_target(&self, host: &Path, remote_user: Option<&str>) -> Option<String> {
+        let mount = self.workspace_mount.as_deref()?;
+        parse_mount_target(&workspace_field_context(host, remote_user).substitute(mount))
+    }
+
+    fn substituted_workspace_folder(
+        &self,
+        host: &Path,
+        remote_user: Option<&str>,
+    ) -> Option<String> {
+        let folder = self.workspace_folder.as_deref()?;
+        Some(workspace_field_context(host, remote_user).substitute(folder))
+    }
+
+    /// The container workspace folder for `remote_user`: what
+    /// `${containerWorkspaceFolder}` means and where commands run.
+    /// `workspaceFolder`, else (not on Compose) the `workspaceMount` target,
+    /// else `/workspaces/<basename>`.
+    ///
+    /// Known limit: steps before the image exists (runArgs, `compose build`)
+    /// pass the declared `remoteUser`, so they agree with later steps only when
+    /// one is declared or the folder has no user-dependent variable.
+    pub fn container_workspace_folder(&self, host: &Path, remote_user: Option<&str>) -> String {
+        self.substituted_workspace_folder(host, remote_user)
+            .or_else(|| {
+                (!self.is_compose())
+                    .then(|| self.declared_mount_target(host, remote_user))
+                    .flatten()
+            })
+            .unwrap_or_else(|| default_container_workspace_folder(host))
+    }
+
+    /// The substitution context for `remote_user`, whose
+    /// `${containerWorkspaceFolder}` is [`Self::container_workspace_folder`].
+    pub fn variable_context<'a>(
+        &self,
+        host: &'a Path,
+        remote_user: Option<&'a str>,
+    ) -> VariableContext<'a> {
+        VariableContext::new(
+            host,
+            remote_user,
+            self.container_workspace_folder(host, remote_user),
+        )
+    }
+
+    /// The env vars Docker Compose interpolates `${localWorkspaceFolder}` and
+    /// friends from, with the folder resolved for `remote_user`.
+    pub fn compose_env(
+        &self,
+        workspace: &Path,
+        remote_user: Option<&str>,
+    ) -> HashMap<String, String> {
+        let workspace_source = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        HashMap::from([
+            (
+                "localWorkspaceFolder".to_string(),
+                workspace_source.to_string_lossy().to_string(),
+            ),
+            (
+                "localWorkspaceFolderBasename".to_string(),
+                crate::util::workspace_folder_name(workspace),
+            ),
+            (
+                "containerWorkspaceFolder".to_string(),
+                self.container_workspace_folder(workspace, remote_user),
+            ),
+        ])
+    }
+
+    /// [`Self::compose_env`] for steps that run before the image exists, which
+    /// can only see the declared `remoteUser`.
+    pub fn compose_build_env(&self, workspace: &Path) -> HashMap<String, String> {
+        self.compose_env(workspace, self.remote_user.as_deref())
+    }
+
+    /// Returns the directory commands run in inside the container: the
+    /// [`Self::container_workspace_folder`].
     ///
     /// `workspaceMount` decides where the source tree is attached;
     /// `workspaceFolder` decides where work happens inside it, which may be the
@@ -378,11 +419,17 @@ impl DevcontainerConfig {
         host: &Path,
         remote_user: Option<&str>,
     ) -> Result<String, DevError> {
-        if let Some(folder) = &self.workspace_folder {
-            return Ok(substitute_variables_with_user(folder, host, remote_user));
-        }
-        self.workspace_mount_target(host, remote_user)
+        Ok(self.container_workspace_folder(host, remote_user))
     }
+}
+
+/// Inside `workspaceFolder` and `workspaceMount`, `${containerWorkspaceFolder}`
+/// would refer to itself, so there it means the default folder.
+fn workspace_field_context<'a>(
+    host: &'a Path,
+    remote_user: Option<&'a str>,
+) -> VariableContext<'a> {
+    VariableContext::with_default_folder(host, remote_user)
 }
 
 /// Extracts the destination value from a Docker `--mount` string.
@@ -473,6 +520,111 @@ mod workspace_mount_tests {
             .workspace_mount_target(&host, None)
             .unwrap();
         assert_eq!(resolved, "/workspace");
+    }
+
+    #[test]
+    fn variable_context_uses_the_effective_workspace_folder() {
+        let host = PathBuf::from("/home/user/my-project");
+        let cases = [
+            (
+                Some("${localWorkspaceFolder}"),
+                None,
+                "/home/user/my-project",
+            ),
+            (None, None, "/workspaces/my-project"),
+            (
+                None,
+                Some("source=/h,target=/srv/app,type=bind"),
+                "/srv/app",
+            ),
+        ];
+        for (folder, mount, expected) in cases {
+            let config = cfg(folder, mount);
+            let ctx = config.variable_context(&host, None);
+            assert_eq!(ctx.substitute("${containerWorkspaceFolder}"), expected);
+        }
+    }
+
+    #[test]
+    fn compose_env_follows_the_workspace_folder() {
+        let workspace = Path::new("/home/user/project");
+        let compose = |folder: &str| -> DevcontainerConfig {
+            serde_json::from_str(&format!(
+                r#"{{"dockerComposeFile":"compose.yml","service":"app"{folder}}}"#
+            ))
+            .unwrap()
+        };
+        let cases = [
+            (compose(""), "/workspaces/project"),
+            (
+                compose(r#","workspaceFolder":"${localWorkspaceFolder}""#),
+                "/home/user/project",
+            ),
+            (
+                compose(r#","workspaceMount":"source=/h,target=/src,type=bind""#),
+                "/workspaces/project",
+            ),
+        ];
+        for (config, expected) in cases {
+            let env = config.compose_env(workspace, None);
+            assert_eq!(env["containerWorkspaceFolder"], expected);
+            assert_eq!(env["localWorkspaceFolder"], "/home/user/project");
+            assert_eq!(env["localWorkspaceFolderBasename"], "project");
+        }
+    }
+
+    #[test]
+    fn compose_workspace_folder_ignores_workspace_mount() {
+        let host = PathBuf::from("/home/user/my-project");
+        let config = DevcontainerConfig {
+            docker_compose_file: Some(DockerComposeFile::Single("compose.yml".into())),
+            service: Some("app".into()),
+            ..cfg(None, Some("source=/h,target=/src,type=bind"))
+        };
+
+        let folder = config.workspace_folder_path(&host, None).unwrap();
+
+        assert_eq!(folder, "/workspaces/my-project");
+        assert_eq!(folder, config.container_workspace_folder(&host, None));
+    }
+
+    #[test]
+    fn workspace_folder_resolves_for_the_passed_user() {
+        let host = PathBuf::from("/home/user/my-project");
+        let folder = cfg(Some("${containerEnv:HOME}/src"), None);
+        assert_eq!(
+            folder.workspace_folder_path(&host, Some("vscode")).unwrap(),
+            "/home/vscode/src"
+        );
+        let mount_only = cfg(None, Some("source=/h,target=${containerEnv:HOME}/src"));
+        assert_eq!(
+            mount_only
+                .workspace_folder_path(&host, Some("vscode"))
+                .unwrap(),
+            "/home/vscode/src"
+        );
+        assert_eq!(
+            mount_only
+                .workspace_mount_target(&host, Some("vscode"))
+                .unwrap(),
+            "/home/vscode/src"
+        );
+    }
+
+    #[test]
+    fn container_workspace_folder_inside_workspace_folder_uses_the_default() {
+        let host = PathBuf::from("/home/user/my-project");
+        let folder = cfg(Some("${containerWorkspaceFolder}/sub"), None)
+            .workspace_folder_path(&host, None)
+            .unwrap();
+        assert_eq!(folder, "/workspaces/my-project/sub");
+        let target = cfg(
+            None,
+            Some("source=/h,target=${containerWorkspaceFolder}-src,type=bind"),
+        )
+        .workspace_mount_target(&host, None)
+        .unwrap();
+        assert_eq!(target, "/workspaces/my-project-src");
     }
 
     #[test]
@@ -675,6 +827,7 @@ mod workspace_mount_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devcontainer::jsonc::parse_jsonc;
     use std::path::PathBuf;
 
     fn parse(json: &str) -> DevcontainerConfig {
@@ -742,7 +895,7 @@ mod tests {
             consistency: Some("fuzzy".into()),
         });
         let emitted = spec
-            .substitute_and_emit(&ws, Some("root"))
+            .substitute_and_emit(&VariableContext::with_default_folder(&ws, Some("root")))
             .expect("should emit a long-form string");
         // `${localEnv:HOME}` is the host env's HOME, not the container user's.
         assert!(
@@ -762,7 +915,9 @@ mod tests {
             readonly: Some(false),
             consistency: None,
         });
-        let emitted = spec.substitute_and_emit(&ws, None).expect("should emit");
+        let emitted = spec
+            .substitute_and_emit(&VariableContext::with_default_folder(&ws, None))
+            .expect("should emit");
         assert!(emitted.contains("type=bind"));
     }
 
@@ -776,7 +931,28 @@ mod tests {
             readonly: None,
             consistency: None,
         });
-        assert!(spec.substitute_and_emit(&ws, None).is_none());
+        assert!(
+            spec.substitute_and_emit(&VariableContext::with_default_folder(&ws, None))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn object_mount_target_follows_the_container_workspace_folder() {
+        let ws = PathBuf::from("/home/user/project");
+        let spec = MountSpec::Object(MountObject {
+            source: Some("deps".into()),
+            target: Some("${containerWorkspaceFolder}/node_modules".into()),
+            r#type: Some("volume".into()),
+            readonly: None,
+            consistency: None,
+        });
+        let ctx = VariableContext::new(&ws, None, "/Users/me/p".to_string());
+        let emitted = spec.substitute_and_emit(&ctx).unwrap();
+        assert!(
+            emitted.contains("target=/Users/me/p/node_modules"),
+            "{emitted}"
+        );
     }
 
     #[test]
@@ -790,7 +966,7 @@ mod tests {
             consistency: None,
         });
         let emitted = spec
-            .substitute_and_emit(&ws, Some("vscode"))
+            .substitute_and_emit(&VariableContext::with_default_folder(&ws, Some("vscode")))
             .expect("should emit a long-form string");
         // containerEnv:HOME expands to /home/<user> for a non-root user.
         assert!(emitted.contains(
@@ -825,7 +1001,7 @@ mod tests {
         // Prove the mount actually emits the expected long-form string.
         let ws = PathBuf::from("/home/user/project");
         let emitted = mounts[0]
-            .substitute_and_emit(&ws, None)
+            .substitute_and_emit(&VariableContext::with_default_folder(&ws, None))
             .expect("should emit a long-form string");
         assert_eq!(
             emitted,

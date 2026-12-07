@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::effective::{
-    absolutize_config_paths, config_definition, prune_reporting_dropped, reject_base_relay_key,
+    absolutize_config_paths, check_base_config, config_definition, effective_config_in,
+    prune_reporting_dropped, read_base_layer,
 };
 use crate::devcontainer::jsonc::parse_jsonc;
 use crate::devcontainer::merge::{LayerId, Provenance, merge_layer_tracked, merge_layers_tracked};
 use crate::devcontainer::recipe::{Recipe, is_empty_object};
 use crate::error::DevError;
 use crate::util::paths::DevHome;
-use crate::util::workspace::{ConfigSource, find_config_source_in};
 
 /// Read a JSON file, stripping comments and trailing commas. Returns `None` if the file doesn't exist.
 fn read_json_file(path: &Path) -> anyhow::Result<Option<Value>> {
@@ -154,28 +154,48 @@ fn inject_feature_origin(prov: &mut Provenance, feature_ref: &str) {
 /// Load a workspace's effective devcontainer config for read-only consumers such
 /// as `dev shell` and `dev exec`.
 ///
+/// Both sources get the base layer, as `dev up` applies it without `--no-base`.
 /// Recipe projects keep no `devcontainer.json` on disk, so resolving them by path
 /// alone yields nothing and callers silently fall back to the image's defaults.
-/// Composing here keeps `remoteUser` and `workspaceFolder` identical to the ones
-/// `dev up` built the container with.
+///
+/// A base that is broken on its own is skipped with a warning rather than
+/// taking the project's own config down with it: `dev down` would skip
+/// `compose down`. `dev up` still fails on it. Any other failure is returned
+/// as it is, even with a base present.
 pub(crate) fn load_workspace_config_in(
     dev_home: &DevHome,
     workspace: &Path,
     runtime_name: &str,
 ) -> anyhow::Result<(PathBuf, DevcontainerConfig)> {
-    match find_config_source_in(dev_home, workspace)? {
-        ConfigSource::Direct(path) => {
-            let config = DevcontainerConfig::from_path(&path)?;
-            Ok((path, config))
-        }
-        ConfigSource::Recipe(recipe_path) => {
-            let recipe = Recipe::from_path(&recipe_path)?;
-            let composed =
-                compose_recipe_config_in(dev_home, &recipe_path, &recipe, runtime_name, true)?;
-            let config = serde_json::from_value(composed.value)?;
-            Ok((composed.config_path, config))
-        }
-    }
+    load_workspace_config_reporting_in(dev_home, workspace, runtime_name, &mut std::io::stderr())
+}
+
+fn load_workspace_config_reporting_in(
+    dev_home: &DevHome,
+    workspace: &Path,
+    runtime_name: &str,
+    warnings: &mut dyn std::io::Write,
+) -> anyhow::Result<(PathBuf, DevcontainerConfig)> {
+    let with_base_err = match effective_config_in(dev_home, workspace, runtime_name, true) {
+        Ok(loaded) => return Ok(loaded),
+        Err(err) => err,
+    };
+    let base_path = dev_home.base_config();
+    let Err(base_err) = check_base_config(&base_path) else {
+        return Err(with_base_err);
+    };
+    let Ok(loaded) = effective_config_in(dev_home, workspace, runtime_name, false) else {
+        return Err(with_base_err);
+    };
+    let base_err = base_err.to_string();
+    let cause = base_err.strip_suffix('.').unwrap_or(&base_err);
+    let _ = writeln!(
+        warnings,
+        "Warning: skipped the base config {}: {cause}. Its settings are not applied \
+         for this command.",
+        base_path.display()
+    );
+    Ok(loaded)
 }
 
 /// Load a workspace's config where a failure degrades behaviour rather than
@@ -272,9 +292,8 @@ fn compose_config_details_tracked_in(
     let mut base_feature_ids = HashSet::new();
     let base = if include_base {
         let base_config_path = dev_home.base_config();
-        let mut base = read_json_file(&base_config_path)?;
+        let mut base = read_base_layer(&base_config_path)?;
         if let Some(ref mut b) = base {
-            reject_base_relay_key(b, &base_config_path)?;
             if let Some(base_dir) = base_config_path.parent() {
                 absolutize_config_paths(b, base_dir);
             }
@@ -581,7 +600,7 @@ fn substitute_bytes(source: &[u8], options: &HashMap<String, String>) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devcontainer::config::DevcontainerConfig;
+    use crate::devcontainer::config::{DevcontainerConfig, MountSpec};
     use crate::devcontainer::features::feature_image_tag;
     use crate::devcontainer::resolve_features;
     use tempfile::TempDir;
@@ -648,6 +667,14 @@ mod tests {
 
         fn recipe_dir(&self) -> PathBuf {
             self.workspace.join(".devcontainer")
+        }
+
+        fn write_committed_config(&self, json: &str) -> PathBuf {
+            let dir = self.workspace.join(".devcontainer");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("devcontainer.json");
+            fs::write(&path, json).unwrap();
+            path
         }
     }
 
@@ -1653,6 +1680,215 @@ mod tests {
 
         assert_eq!(config.remote_user.as_deref(), Some("dev"));
         assert_eq!(config_path, devcontainer_dir.join("devcontainer.json"));
+    }
+
+    fn load_committed(
+        base: &str,
+        project: &str,
+    ) -> (
+        TestDevHome,
+        PathBuf,
+        anyhow::Result<(PathBuf, DevcontainerConfig)>,
+    ) {
+        let env = TestDevHome::new(r#"{"image": "unused"}"#, Some(base), None, "docker");
+        let committed = env.write_committed_config(project);
+        let loaded = load_workspace_config_in(&env.dev_home, &env.workspace, "docker");
+        (env, committed, loaded)
+    }
+
+    #[test]
+    fn a_committed_config_picks_up_the_base_workspace_folder_and_remote_user() {
+        let (_, committed, loaded) = load_committed(
+            r#"{"workspaceFolder": "/from-base", "remoteUser": "vscode"}"#,
+            r#"{"image": "ubuntu:24.04"}"#,
+        );
+        let (config_path, config) = loaded.unwrap();
+
+        assert_eq!(config.workspace_folder.as_deref(), Some("/from-base"));
+        assert_eq!(config.remote_user.as_deref(), Some("vscode"));
+        assert_eq!(config_path, committed);
+    }
+
+    #[test]
+    fn a_committed_workspace_folder_overrides_the_base_one() {
+        let (_, _, loaded) = load_committed(
+            r#"{"workspaceFolder": "/from-base", "remoteUser": "vscode"}"#,
+            r#"{"image": "ubuntu:24.04", "workspaceFolder": "/from-project"}"#,
+        );
+        let (_, config) = loaded.unwrap();
+
+        assert_eq!(config.workspace_folder.as_deref(), Some("/from-project"));
+        assert_eq!(config.remote_user.as_deref(), Some("vscode"));
+    }
+
+    #[test]
+    fn a_committed_compose_config_keeps_its_type_with_the_base_applied() {
+        let (_, _, loaded) = load_committed(
+            r#"{"image": "base:latest", "build": {"dockerfile": "Base.Dockerfile"}, "remoteUser": "vscode", "workspaceFolder": "/from-base"}"#,
+            r#"{"dockerComposeFile": "compose.yml", "service": "app"}"#,
+        );
+        let (_, config) = loaded.unwrap();
+
+        assert!(config.is_compose());
+        assert_eq!(config.service.as_deref(), Some("app"));
+        assert!(config.image.is_none());
+        assert!(config.build.is_none());
+        assert_eq!(config.remote_user.as_deref(), Some("vscode"));
+        assert_eq!(config.workspace_folder.as_deref(), Some("/from-base"));
+    }
+
+    /// Loads through the reporting seam and returns what it warned.
+    fn load_reporting(
+        env: &TestDevHome,
+    ) -> (anyhow::Result<(PathBuf, DevcontainerConfig)>, String) {
+        let mut warnings = Vec::new();
+        let loaded = load_workspace_config_reporting_in(
+            &env.dev_home,
+            &env.workspace,
+            "docker",
+            &mut warnings,
+        );
+        (loaded, String::from_utf8(warnings).unwrap())
+    }
+
+    fn assert_skipped_base_warning(env: &TestDevHome, warning: &str, cause: &str) {
+        let base = env.dev_home.base_config().display().to_string();
+        assert!(warning.contains(&base), "{warning}");
+        assert!(warning.contains("skipped the base config"), "{warning}");
+        assert!(
+            warning.contains("not applied for this command"),
+            "{warning}"
+        );
+        assert!(warning.contains(cause), "{warning}");
+    }
+
+    #[test]
+    fn a_broken_base_is_skipped_with_a_warning_for_a_committed_config() {
+        for (base, cause) in [
+            (r#"{"sshAgent": {"relay": true}}"#, "sshAgent.allowRelay"),
+            (r#"{"remoteUser": "#, "EOF while parsing"),
+            (r#"{"workspaceFolder": 5}"#, "invalid type"),
+        ] {
+            let env = TestDevHome::new(r#"{"image": "unused"}"#, Some(base), None, "docker");
+            let committed = env.write_committed_config(
+                r#"{"dockerComposeFile": "compose.yml", "service": "app", "remoteUser": "dev"}"#,
+            );
+
+            let (loaded, warning) = load_reporting(&env);
+            let (config_path, config) = loaded.expect("the project's own config must still load");
+
+            assert_eq!(config_path, committed);
+            assert!(
+                config.is_compose(),
+                "dev down needs this to run compose down"
+            );
+            assert_eq!(config.remote_user.as_deref(), Some("dev"));
+            assert_skipped_base_warning(&env, &warning, cause);
+        }
+    }
+
+    #[test]
+    fn a_skipped_base_warning_ends_its_cause_with_one_period() {
+        let env = TestDevHome::new(
+            r#"{"image": "unused"}"#,
+            Some(r#"{"sshAgent": {"relay": true}}"#),
+            None,
+            "docker",
+        );
+        env.write_committed_config(r#"{"image": "unused"}"#);
+
+        let (loaded, warning) = load_reporting(&env);
+        loaded.expect("the project's own config must still load");
+
+        assert_skipped_base_warning(&env, &warning, "sshAgent.allowRelay");
+        assert!(!warning.contains(".."), "{warning}");
+    }
+
+    #[test]
+    fn a_valid_base_is_not_blamed_for_a_broken_project() {
+        let env = TestDevHome::new(
+            r#"{"image": "unused"}"#,
+            Some(r#"{"remoteUser": "vscode"}"#),
+            None,
+            "docker",
+        );
+        env.write_committed_config(r#"{"image": 5}"#);
+
+        let (loaded, warning) = load_reporting(&env);
+        let message = loaded
+            .expect_err("a broken project cannot load")
+            .to_string();
+
+        assert!(message.contains("merged config"), "{message}");
+        assert!(warning.is_empty(), "{warning}");
+    }
+
+    #[test]
+    fn a_broken_base_is_skipped_with_a_warning_for_a_recipe() {
+        let env = TestDevHome::new(
+            r#"{"image": "rust:latest", "remoteUser": "vscode"}"#,
+            Some(r#"{"sshAgent": {"relay": true}}"#),
+            None,
+            "docker",
+        );
+        let recipe_dir = env.recipe_dir();
+        fs::create_dir_all(&recipe_dir).unwrap();
+        env.recipe()
+            .write_to(&recipe_dir.join("recipe.json"))
+            .unwrap();
+
+        let (loaded, warning) = load_reporting(&env);
+        let (config_path, config) = loaded.expect("the recipe must still compose");
+
+        assert!(config_path.ends_with("demo/.devcontainer/devcontainer.json"));
+        assert_eq!(config.remote_user.as_deref(), Some("vscode"));
+        assert_skipped_base_warning(&env, &warning, "sshAgent.allowRelay");
+    }
+
+    #[test]
+    fn a_broken_project_beside_a_broken_base_still_reaches_the_warning_path() {
+        let (env, _, loaded) = load_committed(r#"{"sshAgent": {"relay": true}}"#, r#"{"image": "#);
+        let err = loaded.expect_err("a broken project config cannot load either way");
+
+        assert!(!matches!(
+            err.downcast_ref::<DevError>(),
+            Some(DevError::NoConfig(_))
+        ));
+        let message = err.to_string();
+        assert!(message.contains("sshAgent.allowRelay"), "{message}");
+        assert!(
+            load_workspace_config_or_warn(&env.dev_home, &env.workspace, "docker").is_none(),
+            "the warning path must return no config"
+        );
+    }
+
+    #[test]
+    fn a_t3code_shaped_committed_config_lands_in_the_host_workspace() {
+        let (env, _, loaded) = load_committed(
+            r#"{"workspaceFolder": "${localWorkspaceFolder}"}"#,
+            r#"{
+                "image": "node:22",
+                "containerEnv": {"T3CODE_HOME": "${containerWorkspaceFolder}/.t3"},
+                "mounts": ["source=t3code-node-modules,target=${containerWorkspaceFolder}/node_modules,type=volume"]
+            }"#,
+        );
+        let (_, config) = loaded.unwrap();
+
+        assert_eq!(
+            config.workspace_folder_path(&env.workspace, None).unwrap(),
+            env.workspace.display().to_string()
+        );
+        let container_env = config.container_env.as_ref().unwrap();
+        assert_eq!(
+            container_env["T3CODE_HOME"],
+            "${containerWorkspaceFolder}/.t3"
+        );
+        let mounts = config.mounts.as_ref().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert!(
+            matches!(&mounts[0], MountSpec::Plain(spec) if spec.contains("${containerWorkspaceFolder}")),
+            "the loader must leave variables for the field that uses them"
+        );
     }
 
     #[test]
