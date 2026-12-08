@@ -1,6 +1,7 @@
 use anyhow::{Context, bail};
 
 use crate::commands::exec::{ExitSignals, SignalSource, session_secrets};
+use crate::commands::provider_registry_in;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
 use crate::error::DevError;
@@ -40,7 +41,7 @@ pub async fn run(workspace_hash: &str, runtime_override: Option<&str>) -> anyhow
     let dev_home = DevHome::current();
     let record = load_record(&dev_home, workspace_hash)?;
     let runtime = detect_runtime(runtime_choice(&record, runtime_override)).await?;
-    let registry = ProviderRegistry::with_builtins(&record.workspace);
+    let registry = provider_registry_in(&dev_home, &record.workspace, &mut std::io::stderr());
     let outcome = run_with_runtime(
         &record,
         workspace_hash,

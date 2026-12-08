@@ -95,13 +95,42 @@ const GROUP_POLL: Duration = Duration::from_millis(20);
 /// the caller forwards one through `interrupt`. Dropped before the child is
 /// reaped, by a panic or a cancelled caller, it SIGKILLs the group.
 pub(crate) async fn output_within(
+    command: tokio::process::Command,
+    budget: Duration,
+    grace: Duration,
+    interrupt: impl std::future::Future<Output = i32>,
+) -> std::io::Result<Bounded> {
+    run_bounded(command, None, budget, grace, interrupt).await
+}
+
+/// [`output_within`] with `input` written to the child's stdin, which is then
+/// closed. The write runs beside the wait, because writing to completion
+/// first deadlocks once both pipes fill. A broken pipe is not an error here:
+/// the child's exit status says why it stopped reading.
+// Only the macOS secret fallback store feeds a child's stdin today.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) async fn output_within_input(
+    command: tokio::process::Command,
+    input: Vec<u8>,
+    budget: Duration,
+    grace: Duration,
+    interrupt: impl std::future::Future<Output = i32>,
+) -> std::io::Result<Bounded> {
+    run_bounded(command, Some(input), budget, grace, interrupt).await
+}
+
+async fn run_bounded(
     mut command: tokio::process::Command,
+    input: Option<Vec<u8>>,
     budget: Duration,
     grace: Duration,
     interrupt: impl std::future::Future<Output = i32>,
 ) -> std::io::Result<Bounded> {
     use std::process::Stdio;
 
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -111,8 +140,13 @@ pub(crate) async fn output_within(
     let mut guard = GroupGuard::new(child.id().expect("a child not yet waited on has a pid"));
     let stdout = Collector::start(child.stdout.take());
     let stderr = Collector::start(child.stderr.take());
+    let stdin = child.stdin.take();
+    let waited = async {
+        let (_, status) = tokio::join!(write_input(stdin, input), child.wait());
+        status
+    };
     let stopped = tokio::select! {
-        status = child.wait() => {
+        status = waited => {
             guard.leader_reaped();
             let (stdout, stderr) = tokio::join!(stdout.drain(), stderr.drain());
             return Ok(Bounded::Exited(std::process::Output { status: status?, stdout, stderr }));
@@ -122,6 +156,17 @@ pub(crate) async fn output_within(
     };
     stop_group(&mut child, &mut guard, grace).await;
     Ok(stopped)
+}
+
+async fn write_input(stdin: Option<tokio::process::ChildStdin>, input: Option<Vec<u8>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let (Some(mut pipe), Some(bytes)) = (stdin, input) else {
+        return;
+    };
+    if pipe.write_all(&bytes).await.is_ok() {
+        let _ = pipe.shutdown().await;
+    }
 }
 
 /// SIGKILLs the group on drop while its leader, the child, is unreaped.
@@ -604,5 +649,47 @@ exit 5"#;
         assert_eq!(output.stderr, b"err\n");
         assert!(grandchild_alive, "the pipe really was still held");
         assert!(elapsed < DRAIN_BOUND + SLACK, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn input_reaches_stdin_and_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+
+        let ended = guarded(output_within_input(
+            script("cat", tmp.path()),
+            b"line\n".to_vec(),
+            Duration::from_secs(10),
+            GRACE,
+            never(),
+        ))
+        .await;
+
+        let Some(Bounded::Exited(output)) = ended else {
+            panic!("cat should see EOF and exit: {ended:?}");
+        };
+        assert_eq!(output.stdout, b"line\n");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn input_variant_still_times_out_and_kills_the_group() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let ended = guarded(output_within_input(
+            script(IGNORES_TERM, tmp.path()),
+            b"ignored\n".to_vec(),
+            BUDGET,
+            GRACE,
+            never(),
+        ))
+        .await;
+
+        let group = read_pid(&tmp.path().join("child.pid"));
+        let left = group_members(group);
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        let ended = ended.expect("output_within_input outlasted its bounds");
+        assert!(matches!(ended, Bounded::TimedOut), "{ended:?}");
+        assert_eq!(left, "", "the whole group is gone");
     }
 }

@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::cmux::agent;
 use crate::cmux::{Cmux, SESSION_PILL_STYLE, SHELL_KEY, StatusGuard};
 use crate::commands::exec::{ExitSignals, SignalSource, session_secrets};
+use crate::commands::provider_registry_in;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
@@ -21,7 +22,8 @@ pub async fn run(
     shell: Option<&str>,
 ) -> anyhow::Result<()> {
     let runtime = detect_runtime(runtime_override).await?;
-    let registry = ProviderRegistry::with_builtins(workspace);
+    let dev_home = DevHome::current();
+    let registry = provider_registry_in(&dev_home, workspace, &mut std::io::stderr());
     let cmux = Cmux::detect(true);
     let exit_code = run_with_runtime(
         workspace,
@@ -29,7 +31,7 @@ pub async fn run(
         shell,
         &registry,
         &cmux,
-        &DevHome::current(),
+        &dev_home,
     )
     .await?;
 
@@ -889,8 +891,9 @@ mod tests {
         );
     }
 
-    /// Dev builds no cache for `exec` secrets, which is what makes a rotated one
-    /// current in the next shell.
+    /// Nothing about an `exec` secret is remembered between sessions except the
+    /// fallback's saved copy, which only serves when `op` fails. That is what
+    /// makes a rotated one current in the next shell.
     #[tokio::test]
     async fn each_session_resolves_exec_secrets_again() {
         let (workspace, config_path) = workspace_with(Some(ONE_SECRET));

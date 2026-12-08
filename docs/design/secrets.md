@@ -33,7 +33,8 @@ value itself.** The config holds a reference, not a value.
 ## Non-goals
 
 - Storing secret values in any file dev reads. References only.
-- Caching secret values. Dev holds them in memory for one command and drops them.
+- Caching secret values in a general way. Dev holds them in memory for one command
+  and drops them. The one exception is the `op` fallback store, described below.
   Providers may cache their own sessions; that is their business.
 - Secrets for image *builds*. That needs BuildKit build secrets and is a separate
   feature.
@@ -172,16 +173,18 @@ what puts a secret in `docker inspect`, so a secret that must stay out of it use
 `up` or `exec`.
 
 Per-invocation resolution is only tolerable because providers cache their own
-sessions. Dev must not build a cache of its own.
+sessions. Dev's only store of its own is the fallback for `op`, which serves a
+saved value only when `op` fails the whole batch (see Fallback store).
 
 ## Security rules
 
-1. Resolved values are never persisted. Not to the lockfile (which carries only
-   features), not to the `devcontainer.metadata` image label (written from feature
-   metadata), not to any cache. Both are clean today and must stay that way. An `up`
-   value lives only in the root-only tmpfs store inside the container (one directory
-   per workspace under `/dev/shm/dev-secrets`), never on host disk and never in a
-   `dev` cache.
+1. Resolved values are never written to the lockfile (which carries only
+   features), the `devcontainer.metadata` image label (written from feature
+   metadata) or plaintext on host disk. The lockfile and the label are clean today
+   and must stay that way. An `up` value lives only in the root-only tmpfs store
+   inside the container (one directory per workspace under `/dev/shm/dev-secrets`).
+   The one host-side copy is `op` values, saved encrypted in a keychain file dev
+   owns, for the fallback.
 2. `SecretValue` is a newtype whose `Debug` prints `***`, but it does not by itself
    close the leak. `ContainerConfig.env` is a `HashMap<String, String>`
    (`runtime/mod.rs:75`), so the newtype is gone by the time a resolved value lands
@@ -194,6 +197,28 @@ sessions. Dev must not build a cache of its own.
 4. Values still land in `docker inspect` on the container via the create-time half.
    That is inherent to environment variables and should be documented, not papered
    over.
+
+## Fallback store
+
+When `op` fails a whole batch, dev can serve the last value it resolved. It is
+opt-in: `secrets.fallback` is off unless the base config sets it to `true`, and only
+the base config is read, so a project cannot turn it on. While it is on, every good
+`op` resolve overwrites the saved copy in `~/.dev/secrets/fallback.keychain-db`, a
+keychain file dev creates and never adds to the search list. The password for it
+sits in a file beside it, so the protection is about that of a 0600 file: the gain
+is that values are encrypted at rest.
+
+- **Not the login Keychain.** It locks with the screen, and every call against it
+  raises a SecurityAgent dialog. Passing `-T` on update raised an ACL dialog too.
+- **Not `security-framework`.** Keychain ACLs tie to the binary's code signature,
+  which is ad hoc here and changes every release, so each new `dev` would be a
+  stranger to its own items.
+- **Values cross only over stdin.** Dev drives `security -i` and writes values and
+  the keychain password to its stdin, never to argv, where `ps` would show them.
+- **A dismissed prompt is not an outage.** Dev's `op` provider turns a dismissed
+  1Password prompt into a per-key failure for every key in the batch, not a
+  whole-batch error, so the registry never serves a saved copy over a person's "no". The registry does no
+  string matching; the `op` provider decides.
 
 ## Reference CLI compatibility
 

@@ -144,6 +144,45 @@ impl DevHome {
             .join(format!("{workspace_hash}.lock"))
     }
 
+    /// A workspace's record of which secrets the last `dev up` took from the
+    /// fallback, `~/.dev/secret-fallback/<workspace-hash>.json`. Its own
+    /// directory, so the store's permission checks never see a file they
+    /// don't own.
+    pub fn secret_fallback_state_file(&self, workspace_hash: &str) -> PathBuf {
+        self.root
+            .join("secret-fallback")
+            .join(format!("{workspace_hash}.json"))
+    }
+
+    /// The directory the secret fallback store lives in, `~/.dev/secrets/`.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    /// The keychain file holding the last good value of each secret,
+    /// `~/.dev/secrets/fallback.keychain-db`.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn secret_fallback_keychain(&self) -> PathBuf {
+        self.secrets_dir().join("fallback.keychain-db")
+    }
+
+    /// The password that unlocks the fallback keychain,
+    /// `~/.dev/secrets/fallback.password`.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn secret_fallback_password(&self) -> PathBuf {
+        self.secrets_dir().join("fallback.password")
+    }
+
+    /// The lock guarding the fallback store, `~/.dev/secrets/fallback.lock`.
+    /// Separate from the password file because that one is replaced by
+    /// rename: a lock taken on an inode a rename then unlinks stops
+    /// excluding anything.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn secret_fallback_lock(&self) -> PathBuf {
+        self.secrets_dir().join("fallback.lock")
+    }
+
     /// The directory `dev` keeps ssh server material in, `~/.dev/ssh/`.
     pub fn ssh_dir(&self) -> PathBuf {
         self.root.join("ssh")

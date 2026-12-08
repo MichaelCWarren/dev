@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::commands::provider_registry_in;
 use crate::commands::shell::resolve_workdir;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
@@ -56,14 +57,15 @@ pub async fn run(
 ) -> i32 {
     let result = async {
         let runtime = detect_runtime(runtime_override).await?;
-        let registry = ProviderRegistry::with_builtins(workspace);
+        let dev_home = DevHome::current();
+        let registry = provider_registry_in(&dev_home, workspace, &mut std::io::stderr());
         run_with_runtime(
             workspace,
             runtime.as_ref(),
             options,
             cmd,
             &registry,
-            &DevHome::current(),
+            &dev_home,
             CallerIo::process(),
         )
         .await
@@ -323,8 +325,18 @@ async fn resolve_exec_values(
     registry: &ProviderRegistry,
     secrets: &ValidatedSecrets,
 ) -> Result<Vec<(String, SecretValue)>, DevError> {
+    resolve_exec_values_to(registry, secrets, &mut std::io::stderr()).await
+}
+
+async fn resolve_exec_values_to(
+    registry: &ProviderRegistry,
+    secrets: &ValidatedSecrets,
+    warnings_out: &mut dyn std::io::Write,
+) -> Result<Vec<(String, SecretValue)>, DevError> {
     let entries: Vec<SecretRef> = secrets.entries_at(ResolveTime::Exec).cloned().collect();
-    registry.resolve_all(&entries).await
+    let resolution = registry.resolve_all(&entries).await?;
+    crate::commands::print_warnings(warnings_out, resolution.report.warnings());
+    Ok(resolution.values)
 }
 
 /// How a `dev exec` ended, short of `dev` failing; see [`attend_command`].
@@ -1869,8 +1881,9 @@ mod tests {
         }
     }
 
-    /// Dev keeps no cache of its own for `exec` secrets, which is what lets a
-    /// rotated one reach the next command without a recreate.
+    /// Nothing about an `exec` secret is remembered between invocations except
+    /// the fallback's saved copy, which only serves when `op` fails. That is
+    /// what lets a rotated one reach the next command without a recreate.
     #[tokio::test]
     async fn nothing_is_remembered_between_invocations() {
         let (workspace, config_path) = workspace_with_secrets(TWO_SECRETS);
@@ -1893,6 +1906,123 @@ mod tests {
         }
 
         assert_eq!(provider.calls(), 2);
+    }
+
+    const OP_REF: &str = "vault-sentinel/item/field";
+
+    fn op_token_secrets() -> String {
+        format!(
+            r#"{{"version":1,"secrets":{{"TOKEN":{{"provider":"op","ref":"{OP_REF}","resolve":"exec"}}}}}}"#
+        )
+    }
+
+    fn op_token_key() -> crate::devcontainer::secrets::fallback::FallbackKey {
+        let token =
+            crate::devcontainer::secrets::reference::SecretRef::new("TOKEN", "op", OP_REF).unwrap();
+        crate::devcontainer::secrets::fallback::fallback_key(&token)
+    }
+
+    fn op_registry(
+        workspace: &Path,
+        provider: FakeProvider,
+        store: &crate::devcontainer::secrets::fallback::FakeFallbackStore,
+    ) -> ProviderRegistry {
+        registry_with(workspace, provider.named("op").supporting_fallback())
+            .with_fallback(Box::new(store.clone()))
+    }
+
+    async fn run_with_op(workspace: &Path, runtime: &ExecFakeRuntime, registry: &ProviderRegistry) {
+        run_with_runtime(
+            workspace,
+            runtime,
+            PLAIN,
+            &words(&["cargo", "test"]),
+            registry,
+            &DevHome::at(workspace.join("dev-home")),
+            silent_stdio(),
+        )
+        .await
+        .expect("dev exec should run the command");
+    }
+
+    #[tokio::test]
+    async fn an_exec_op_secret_falls_back_when_op_is_down() {
+        use crate::devcontainer::secrets::fallback::FakeFallbackStore;
+        let (workspace, config_path) = workspace_with_secrets(&op_token_secrets());
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let store =
+            FakeFallbackStore::new().with_saved(op_token_key(), "saved-sentinel", 1_782_000_000);
+        let registry = op_registry(
+            workspace.path(),
+            FakeProvider::unavailable("op is not signed in"),
+            &store,
+        );
+
+        run_with_op(workspace.path(), &runtime, &registry).await;
+
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "saved-sentinel")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exec_op_secret_that_resolves_is_saved() {
+        use crate::devcontainer::secrets::fallback::FakeFallbackStore;
+        let (workspace, config_path) = workspace_with_secrets(&op_token_secrets());
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let store = FakeFallbackStore::new();
+        let registry = op_registry(
+            workspace.path(),
+            FakeProvider::answering(&[("TOKEN", "live-sentinel")]),
+            &store,
+        );
+
+        run_with_op(workspace.path(), &runtime, &registry).await;
+
+        let saved = store.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[&op_token_key()].value.expose(), "live-sentinel");
+    }
+
+    #[tokio::test]
+    async fn exec_fallback_warning_is_written() {
+        use crate::devcontainer::secrets::fallback::FakeFallbackStore;
+        let (workspace, config_path) = workspace_with_secrets(&op_token_secrets());
+        let store =
+            FakeFallbackStore::new().with_saved(op_token_key(), "saved-sentinel", 1_782_000_000);
+        let registry = op_registry(
+            workspace.path(),
+            FakeProvider::unavailable("op is not signed in"),
+            &store,
+        );
+        let secrets = crate::devcontainer::secrets::validate::validate_secrets_for_config(
+            &DevHome::at(workspace.path().join("dev-home")),
+            &config_path,
+            &VariableContext::with_default_folder(workspace.path(), None),
+            false,
+            &registry,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let values = super::resolve_exec_values_to(&registry, &secrets, &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(values[0].1.expose(), "saved-sentinel");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Warning: "), "{text}");
+        assert!(text.contains("`TOKEN`"), "{text}");
+        assert!(
+            text.contains(
+                &crate::devcontainer::secrets::fallback_use::format_local_time(1_782_000_000)
+            ),
+            "{text}"
+        );
+        assert!(text.contains("op is not signed in"), "{text}");
+        assert!(!text.contains("saved-sentinel"), "{text}");
+        assert!(!text.contains("vault-sentinel"), "{text}");
     }
 
     async fn run_command(

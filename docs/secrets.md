@@ -3,9 +3,10 @@
 `dev` can fetch secret values itself and inject them into the container. A
 `secrets.json` beside your devcontainer config holds *references*, a provider name
 and a locator, and never values. Nothing has to be exported in your shell.
-`dev` never writes a resolved value to the host's disk: not the lockfile, not the
-`devcontainer.metadata` image label, and no cache anywhere. A value resolved as
-`up` sits in a tmpfs inside the container. That is memory, not disk. See
+`dev` never writes a resolved value to the lockfile, the `devcontainer.metadata`
+image label or plaintext on the host's disk. The one host-side copy is an
+encrypted save of `op` values, kept for [the fallback](#when-a-provider-is-down-the-fallback) once you turn it on. A value resolved as `up` sits in a
+tmpfs inside the container. That is memory, not disk. See
 [when secrets are resolved](#when-secrets-are-resolved).
 
 This is the one thing `remoteEnv` cannot do. `remoteEnv` copies a value `dev` can
@@ -369,7 +370,8 @@ With more than one 1Password account configured, name the one to use:
 
 - **Options:** `account`.
 - **Failure:** `op` is not installed, `op` is not authorized, or the reference
-  names nothing.
+  names nothing. On macOS, with the fallback turned on, when `op` fails the whole
+  batch, `dev` can use the last value it saved. See [the fallback](#when-a-provider-is-down-the-fallback).
 
 **Every `op` reference in one file is resolved in a single `op inject`.** Eight
 secrets cost one biometric prompt, not eight. References that name different
@@ -810,7 +812,8 @@ and prints the store error first so it is not lost.
 The store is not under `/run`, because Docker does not mount a tmpfs there, and the
 values would land on disk in the container's writable layer. A tmpfs mounted at
 create would need every existing container recreated, and Apple cannot mount a tmpfs
-at all. A host-side cache would break the rule that no resolved value is kept on disk.
+at all. The fallback store is the one host-side copy, and it is encrypted and
+holds `op` values only. See [the fallback](#when-a-provider-is-down-the-fallback).
 
 A plain-image container's store is gone once it stops, because its `/dev/shm` is its
 own. A Compose service that shares `/dev/shm` through `ipc:` keeps the store across
@@ -849,8 +852,92 @@ then `dev up`, or `dev up --rebuild`). A rotated `create` value needs
 
 Providers cache their own sessions, which keeps the per-command cost low. That cost
 applies to `exec` entries only, since each session resolves them. An `up` entry costs
-one resolution per `dev up`. `dev` builds no cache of its own and holds values in
-memory for the length of one command.
+one resolution per `dev up`. Apart from [the fallback](#when-a-provider-is-down-the-fallback), `dev` keeps no copy of a value
+and holds it in memory for the length of one command.
+
+## When a provider is down: the fallback
+
+On macOS, `dev` can serve the last value it resolved for an `op` entry when `op`
+cannot answer. It is off until you turn it on in your base config:
+
+```sh
+dev base config set secrets.fallback true
+```
+
+This is base config only; a project cannot set it, either way.
+
+**When it falls back.**
+
+- Only on macOS, and only for entries whose provider is `op`. No other provider ever
+  falls back.
+- Only when `op` fails the whole batch: not authorized, timed out, not installed,
+  could not start, or a network failure. A missing item (`isn't an item`) still
+  fails, or is skipped when optional, as before.
+- If you dismiss the 1Password prompt, `dev` does not use the saved copy. Each key
+  fails, or is skipped when optional, with the same "`op` is not authorized"
+  message as before.
+- For optional and required entries alike. With no saved value, nothing changes.
+- At every resolve time: `create`, `up` and `exec`.
+
+**What it prints.** One line per key, naming the variable, the provider, the time the
+value was saved and the provider's reason, and never the value:
+
+```
+Warning: secret `LINEAR_API_KEY` is using the value saved 2026-06-20 09:15 because provider `op` failed: <reason>
+```
+
+**What is saved and where.** While the fallback is on, every successful `op` resolve
+overwrites the saved value in `~/.dev/secrets/fallback.keychain-db`. That is a
+keychain file `dev` creates. It is never added to your keychain search list, and
+`dev` never touches your login keychain. Its password is random and sits in a file beside it. The folder is 0700 and
+both files are 0600. `dev` repairs looser modes with a warning, and refuses symlinks
+and files it does not own. A store error is a warning, never a failed command. An
+empty value is saved like any other. A value too long for the store is not saved,
+`dev` names it in a warning, and the key's older saved copy is cleared. A save that
+fails prints `could not save secret fallback values` instead. `security` runs a save
+one line at a time, so a failed save may already have updated or cleared some keys
+and left the rest as they were. Each key is current again after its next successful
+save.
+
+**One saved copy per provider, reference and options.** The saved copy is keyed by
+the provider, the reference and the entry's options, not by the variable name or the
+workspace. An entry without `account` that relies on `OP_ACCOUNT` or `op`'s default
+account to choose between accounts shares one saved copy across those accounts. If
+you switch accounts that way, set `account` on the entry.
+
+**The security note, plainly.** The password file sits next to the keychain, so the
+protection is about that of a 0600 file. Any process running as you can read both and
+decrypt. The one gain over a plain file is that values are encrypted at rest and never
+in plaintext on disk. If that is not enough, leave the fallback off.
+
+**Turning it off.**
+
+```sh
+dev base config set secrets.fallback false
+```
+
+or `dev base config unset secrets.fallback`. Turning it off stops saving and serving;
+it does not delete `~/.dev/secrets`. For one entry, set `"cache": false` in the object
+form. The shorthand form is always saved while the fallback is on.
+
+`secrets.opTimeoutSeconds` (base only, default 30) is how long `op` may run before
+`dev` kills it and treats the batch as failed.
+
+**`dev status`.** While a container is running, the `secrets` row is the first row of
+the checks table. It shows which keys the last `dev up` took from the fallback and
+when they were saved:
+
+```
+secrets          warning   LINEAR_API_KEY (op, saved 2026-06-20 09:15)
+```
+
+Under the table it prints what to do: "Unlock 1Password and run `dev up` to refresh
+`<up keys>`." A `create` key is in the container's environment, so it adds that
+refreshing those needs `dev up --rebuild`. `dev status --json` carries the same
+records under `secretFallback`, each with `key`, `provider`, `savedAt` and `resolve`,
+and the row also appears in `checks`. Only `dev up` records this. `dev exec` and
+`dev shell` warn but do not record. A `dev up` that reuses a container replaces the
+`up` records and keeps the `create` ones.
 
 ## Precedence
 
@@ -1034,10 +1121,11 @@ worth stating plainly: `/proc/<pid>/cmdline` is world readable, so an assignment
 in argv is legible to every user on the host, while `/proc/<pid>/environ` is
 readable only by the process owner.
 
-**`dev` never writes a resolved value to the host's disk.** Not the lockfile, not
-the `devcontainer.metadata` image label, and no cache anywhere. An `up` value is
-written only to the container's tmpfs, which is memory and clears when the container
-stops. Other values live in memory for the length of one command.
+**`dev` never writes a resolved value to the lockfile, the `devcontainer.metadata`
+image label or plaintext on the host's disk.** An `up` value is written only to the
+container's tmpfs, which is memory and clears when the container stops. Other values
+live in memory for the length of one command. The one exception is the encrypted
+save of `op` values described in [the fallback](#when-a-provider-is-down-the-fallback).
 
 Inside `dev`, a resolved value lives in a `SecretValue` whose `Debug` and
 `Display` both print `***`, and `expose()` is the only way out of it. So
@@ -1193,7 +1281,7 @@ it.
 | `secrets[].ref` | string | The reference body, with the `foo://` scheme already stripped and variables already substituted. |
 | `secrets[].options` | object | The object form's unrecognized keys, verbatim. **Absent when empty.** An option written as `""` stays on the wire as `""` and stays distinguishable from one that is not there. |
 
-`dev` never sends `optional`, `resolve` or `createTime`. What to do about a failure is
+`dev` never sends `optional`, `resolve`, `createTime` or `cache`. What to do about a failure is
 `dev`'s policy, not the plugin's.
 
 ### The response
@@ -1379,6 +1467,12 @@ key `dev` does not recognize, so it arrived in `options` untouched.
 | ``set either `resolve` or `createTime`, not both`` | Keep one of the two on the entry. `resolve` is the current key. |
 | `` field `resolve` must be one of `create`, `up`, `exec` `` | The `resolve` value is a misspelling or an unknown time. Use one of those three names. |
 | ``are not stored in this container; run `dev up` to store them`` | Run `dev up`. The store clears when something outside `dev` restarts the container, which is why it went missing. If the last `dev up` used `--secrets` with a file that leaves the key out, run `dev up` without it. |
+| ``Warning: secret `KEY` is using the value saved <time> because provider `op` failed: <reason>`` | `op` failed the whole batch, so `dev` used the last value it saved. Unlock or sign in to 1Password and run `dev up` (or `dev up --rebuild` for a `create` key) to refresh it. See [the fallback](#when-a-provider-is-down-the-fallback). |
+| ``secret `KEY` is too long for the fallback store (<n> bytes), so it was not saved`` | `dev` sends each value to `security` as one line of hex, which doubles its size, and keeps that line to at most 4,000 bytes. So a value over about 1,900 bytes cannot be saved. The live value was still used. The key's older saved copy was cleared, so an outage fails as it would without the fallback. |
+| ``Tightened the permissions on <path> from <mode> to <mode>.`` | The fallback store's folder or file was looser than 0700 or 0600, and `dev` fixed it. Nothing to do unless something keeps loosening it. |
+| ``The secret fallback store at <path> is unavailable: it is a symlink`` (or ``it is owned by another user``, ``it is not a directory`` / ``a regular file``) | `dev` refuses a store path it does not own outright. Move the path aside, or delete `~/.dev/secrets` to start a fresh store. Secrets still resolve from the provider. |
+| ``could not save secret fallback values: …`` / ``could not read saved secret fallback values: …`` | The store failed. It is a warning, never a failed command. The error after the colon says why. `security` runs a save one line at a time, so a failed save may already have updated or cleared some keys. Each key is current again after its next successful save. |
+| ``could not record which secrets came from the fallback: …`` | `dev up` could not write `~/.dev/secret-fallback/<hash>.json`, so the `secrets` row of `dev status` may be out of date. `dev up` itself succeeded. Fix what the error names. |
 | ``are not in container `` … ``Run `dev up --rebuild` `` | A `create` key was added after the container was created. Run `dev up --rebuild`. |
 | ``could not read the `up` secret store`` | The store read failed, and the error after the colon says why. Only optional keys were left out. If it says `od is missing in this container`, install `od` (coreutils). Otherwise fix what the error names, or use `"resolve": "exec"`. |
 | ``so the check for missing create-time secrets was skipped`` | `dev up` could not read a reused container's env, so it could not check for missing `create` keys. The runtime's error text is left out on purpose, because it can quote `create` values; the parentheses name the kind of error instead. Check that the container runtime is running and the container still exists. `dev up` itself still succeeded. |
@@ -1392,9 +1486,11 @@ key `dev` does not recognize, so it arrived in `options` untouched.
 - **No secrets for image builds.** Injection is container environment. A build
   that needs a credential needs BuildKit build secrets, which is a separate
   feature.
-- **No caching by `dev`.** Each `dev exec`, `dev shell` and ssh session pays one
+- **No general cache.** Each `dev exec`, `dev shell` and ssh session pays one
   provider round trip for each `exec` entry. An `up` entry costs one round trip per
-  `dev up`. That is only affordable because providers cache their own sessions.
+  `dev up`. That is only affordable because providers cache their own sessions. The
+  only saved copy is the `op` fallback, which serves a value only when `op` fails.
+  See [the fallback](#when-a-provider-is-down-the-fallback).
 - **Already-running processes keep their old values.** A rotated `up` value reaches a
   process started at `postStart` only after the container restarts (`dev down`, then
   `dev up`). A rotated `create` value needs `dev up --rebuild`.

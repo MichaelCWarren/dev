@@ -67,6 +67,10 @@
   written only by `dev up` through a root exec's env and refused off tmpfs. Every rename happens
   inside that parent: a rename straight into world-writable `/dev/shm` follows a planted symlink.
   A missing `up` key says run `dev up`; a provider fallback brings back a prompt per session.
+- The secret fallback store (`src/devcontainer/secrets/fallback.rs`) is a dev-owned keychain file,
+  never the login keychain: that one locks with the screen and every `security` call against it
+  prompts. Never pass `-T` or `-A` on update. Values and the keychain password go only over
+  `security -i`'s stdin, never argv.
 - The `ssh server` row of `dev status` runs host `ssh -F <alias file>`, never the user's
   `~/.ssh/config`, so it does not prove the `Include` line exists. It is the last row, after
   cmux relay. T3's `dev-t3-${devcontainerId}` volume lives in the user's base config, not `dev`.

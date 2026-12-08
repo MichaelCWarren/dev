@@ -8,9 +8,11 @@ use crate::cli::ConfigAction;
 use crate::collection::{fetch_all_features, fetch_collection_index};
 use crate::devcontainer::compose::compose_recipe_config;
 use crate::devcontainer::recipe::Recipe;
+use crate::devcontainer::secrets::settings::{parse_fallback, parse_op_timeout};
 use crate::runtime::{
     ACCEPTED_RUNTIME_VALUES, ALLOW_RELAY_PROPERTY, DEFAULT_RUNTIME_PROPERTY,
-    DOCKER_SOCKET_PROPERTY, RuntimeName, detect_runtime,
+    DOCKER_SOCKET_PROPERTY, OP_TIMEOUT_PROPERTY, RuntimeName, SECRETS_FALLBACK_PROPERTY,
+    detect_runtime,
 };
 use crate::tui::prompts;
 use crate::util::workspace::{ConfigSource, find_config_source};
@@ -238,14 +240,19 @@ fn nested_value<'a>(json: &'a Value, property: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-fn apply_set(obj: &mut serde_json::Map<String, Value>, property: &str, value: &str) -> String {
-    let json_value = if let Ok(n) = value.parse::<u64>() {
+/// The JSON `config set` writes for a command-line value.
+fn scalar_value(value: &str) -> Value {
+    if let Ok(n) = value.parse::<u64>() {
         Value::Number(n.into())
     } else if let Ok(b) = value.parse::<bool>() {
         Value::Bool(b)
     } else {
         Value::String(value.to_string())
-    };
+    }
+}
+
+fn apply_set(obj: &mut serde_json::Map<String, Value>, property: &str, value: &str) -> String {
+    let json_value = scalar_value(value);
     match nested_entry(obj, property, /* create */ true) {
         Some((map, key)) => {
             map.insert(key.to_string(), json_value);
@@ -469,30 +476,55 @@ fn persist_to_recipe(
 /// Base-scope-only scalar keys, shared by `config_list` and
 /// `interactive_other` so the two lists can't drift apart the way
 /// `defaultRuntime`-shaped keys otherwise tend to.
-const BASE_ONLY_SCALAR_KEYS: [&str; 3] = [
+const BASE_ONLY_SCALAR_KEYS: [&str; 5] = [
     DEFAULT_RUNTIME_PROPERTY,
     DOCKER_SOCKET_PROPERTY,
     ALLOW_RELAY_PROPERTY,
+    SECRETS_FALLBACK_PROPERTY,
+    OP_TIMEOUT_PROPERTY,
 ];
 
 /// Every base-only key refuses a project or global target the same way; only
 /// the example it points the user at differs. Binding the key list by length
-/// makes a third entry in `BASE_ONLY_SCALAR_KEYS` a compile error here rather
+/// makes a new entry in `BASE_ONLY_SCALAR_KEYS` a compile error here rather
 /// than a key handed `defaultRuntime`'s example.
 fn base_only_scope_error(property: &str) -> anyhow::Error {
-    let [default_runtime, docker_socket, allow_relay] = BASE_ONLY_SCALAR_KEYS;
+    let [
+        default_runtime,
+        docker_socket,
+        allow_relay,
+        secrets_fallback,
+        op_timeout,
+    ] = BASE_ONLY_SCALAR_KEYS;
     let example = if property == docker_socket {
         "<path>"
     } else if property == default_runtime {
         "<docker|podman|apple>"
-    } else if property == allow_relay {
+    } else if property == allow_relay || property == secrets_fallback {
         "<true|false>"
+    } else if property == op_timeout {
+        "<seconds>"
     } else {
         "<value>"
     };
     anyhow::anyhow!(
         "{property} is a user-wide dev preference. Use `dev base config set {property} {example}`."
     )
+}
+
+/// Checks the value as `apply_set` will write it, with the rules the reader
+/// applies, so a value `set` accepts never reads back as a warning.
+fn check_secret_setting_value(property: &str, value: &str) -> anyhow::Result<()> {
+    let written = scalar_value(value);
+    if property == SECRETS_FALLBACK_PROPERTY && parse_fallback(&written).is_none() {
+        anyhow::bail!("{SECRETS_FALLBACK_PROPERTY} must be true or false: '{value}'.");
+    }
+    if property == OP_TIMEOUT_PROPERTY && parse_op_timeout(&written).is_none() {
+        anyhow::bail!(
+            "{OP_TIMEOUT_PROPERTY} must be a whole number of seconds, at least 1: '{value}'."
+        );
+    }
+    Ok(())
 }
 
 fn config_set(target: &ConfigTarget<'_>, property: &str, value: &str) -> anyhow::Result<()> {
@@ -507,6 +539,7 @@ fn config_set(target: &ConfigTarget<'_>, property: &str, value: &str) -> anyhow:
     if property == DOCKER_SOCKET_PROPERTY && !value.starts_with('/') {
         anyhow::bail!("{DOCKER_SOCKET_PROPERTY} must be an absolute path: '{value}'.");
     }
+    check_secret_setting_value(property, value)?;
 
     let mut json = read_target_config(target)?;
     let obj = json
@@ -1255,6 +1288,89 @@ mod tests {
             !docker_socket.contains("<docker|podman|apple>"),
             "a path key must not be offered a runtime name: {docker_socket}"
         );
+        let timeout = base_only_scope_error(OP_TIMEOUT_PROPERTY).to_string();
+        assert!(
+            timeout.contains("dev base config set secrets.opTimeoutSeconds <seconds>"),
+            "{timeout}"
+        );
+        let fallback = base_only_scope_error(SECRETS_FALLBACK_PROPERTY).to_string();
+        assert!(
+            fallback.contains("dev base config set secrets.fallback <true|false>"),
+            "{fallback}"
+        );
+    }
+
+    #[test]
+    fn the_secret_settings_are_base_scope_only_and_land_where_the_reader_looks() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("base/devcontainer.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"features":{}}"#).unwrap();
+        let dev_home = crate::util::paths::DevHome::at(home.path());
+
+        for (key, example) in [
+            ("secrets.fallback", "<true|false>"),
+            ("secrets.opTimeoutSeconds", "<seconds>"),
+        ] {
+            let value = if key == "secrets.fallback" {
+                "true"
+            } else {
+                "45"
+            };
+            let refused = config_set(&target_for(&path), key, value)
+                .expect_err("a project must not set a base-only secret setting")
+                .to_string();
+            assert!(
+                refused.contains(&format!("dev base config set {key} {example}")),
+                "{refused}"
+            );
+        }
+        assert!(
+            read_config(&path).unwrap().get("secrets").is_none(),
+            "a refused set must write nothing"
+        );
+
+        config_set(&base_target_for(&path), "secrets.opTimeoutSeconds", "45").unwrap();
+        config_set(&base_target_for(&path), "secrets.fallback", "true").unwrap();
+        let json = read_config(&path).unwrap();
+        assert_eq!(json["secrets"]["opTimeoutSeconds"], 45, "{json}");
+        let (settings, warnings) = crate::runtime::secret_settings_in(&dev_home);
+        assert!(settings.fallback, "{json}");
+        assert_eq!(settings.op_timeout, std::time::Duration::from_secs(45));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        config_unset(&base_target_for(&path), "secrets.opTimeoutSeconds").unwrap();
+        config_unset(&base_target_for(&path), "secrets.fallback").unwrap();
+        let (settings, _) = crate::runtime::secret_settings_in(&dev_home);
+        assert_eq!(
+            settings,
+            crate::devcontainer::secrets::SecretSettings::default()
+        );
+    }
+
+    #[test]
+    fn setting_a_bad_secret_setting_is_rejected_without_writing() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("base/devcontainer.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"features":{}}"#).unwrap();
+        config_set(&base_target_for(&path), "secrets.opTimeoutSeconds", "12").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        for (key, value) in [
+            ("secrets.opTimeoutSeconds", "0"),
+            ("secrets.opTimeoutSeconds", "-1"),
+            ("secrets.opTimeoutSeconds", "abc"),
+            ("secrets.opTimeoutSeconds", "1.5"),
+            ("secrets.fallback", "yes"),
+        ] {
+            let err = config_set(&base_target_for(&path), key, value)
+                .expect_err(value)
+                .to_string();
+            assert!(err.contains(key), "{err}");
+            assert!(err.contains(&format!("'{value}'")), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), before, "{key}={value} wrote");
+        }
     }
 
     /// The scope guard for the relay grant. It is not the fix — a

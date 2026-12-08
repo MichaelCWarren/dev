@@ -20,7 +20,14 @@ use crate::error::DevError;
 use std::collections::BTreeMap;
 
 /// Keys the object form spells itself. Everything else is a provider option.
-const RESERVED_KEYS: [&str; 5] = ["provider", "ref", "optional", "createTime", "resolve"];
+const RESERVED_KEYS: [&str; 6] = [
+    "provider",
+    "ref",
+    "optional",
+    "createTime",
+    "resolve",
+    "cache",
+];
 
 /// When a secret is resolved: into the container's environment at creation,
 /// on every `dev up`, or only when a command runs in it.
@@ -58,6 +65,7 @@ pub struct SecretRef {
     options: BTreeMap<String, serde_json::Value>,
     optional: bool,
     resolve_time: ResolveTime,
+    cache: bool,
 }
 
 #[allow(dead_code)]
@@ -90,6 +98,7 @@ impl SecretRef {
             BTreeMap::new(),
             false,
             ResolveTime::Create,
+            true,
         )
     }
 
@@ -111,6 +120,10 @@ impl SecretRef {
 
     pub fn optional(&self) -> bool {
         self.optional
+    }
+
+    pub fn cache(&self) -> bool {
+        self.cache
     }
 
     pub fn resolve_time(&self) -> ResolveTime {
@@ -193,6 +206,11 @@ impl SecretRef {
         self
     }
 
+    pub fn with_cache(mut self, cache: bool) -> Self {
+        self.cache = cache;
+        self
+    }
+
     pub fn with_resolve_time(mut self, resolve_time: ResolveTime) -> Self {
         self.resolve_time = resolve_time;
         self
@@ -207,6 +225,7 @@ fn build(
     options: BTreeMap<String, serde_json::Value>,
     optional: bool,
     resolve_time: ResolveTime,
+    cache: bool,
 ) -> Result<SecretRef, DevError> {
     if key.is_empty() {
         return Err(reference_error(
@@ -225,6 +244,7 @@ fn build(
         options,
         optional,
         resolve_time,
+        cache,
     })
 }
 
@@ -247,6 +267,7 @@ fn parse_shorthand(key: &str, text: &str) -> Result<SecretRef, DevError> {
         BTreeMap::new(),
         false,
         ResolveTime::Create,
+        true,
     )
 }
 
@@ -260,6 +281,7 @@ fn parse_object(
     let reference = required_string(key, map, "ref")?;
     let optional = optional_bool(key, map, "optional", false)?;
     let resolve_time = resolve_time_field(key, map)?;
+    let cache = optional_bool(key, map, "cache", true)?;
     build(
         key.to_string(),
         provider,
@@ -267,6 +289,7 @@ fn parse_object(
         collect_options(map),
         optional,
         resolve_time,
+        cache,
     )
 }
 
@@ -775,6 +798,11 @@ mod tests {
                 "boolean",
             ),
             (
+                r#"{"provider":"op","ref":"a/b/c","cache":"no"}"#,
+                "cache",
+                "boolean",
+            ),
+            (
                 r#"{"provider":"op","ref":"a/b/c","createTime":1}"#,
                 "createTime",
                 "boolean",
@@ -827,6 +855,7 @@ mod tests {
             format!(r#"{{"provider":"my provider","ref":"{SENTINEL}"}}"#),
             format!(r#"{{"provider":3,"ref":"{SENTINEL}"}}"#),
             format!(r#"{{"provider":"op","ref":"{SENTINEL}","optional":"yes"}}"#),
+            format!(r#"{{"provider":"op","ref":"{SENTINEL}","cache":1}}"#),
             format!(r#"{{"provider":"op","ref":"{SENTINEL}","createTime":1}}"#),
             format!(r#"{{"provider":"op","ref":"{SENTINEL}","resolve":"up","createTime":true}}"#),
             format!(r#"{{"provider":"op","ref":"{SENTINEL}","resolve":"later"}}"#),
@@ -839,5 +868,27 @@ mod tests {
             assert!(msg.contains("T"), "names the key for {json}: {msg}");
             assert!(!msg.contains(SENTINEL), "leaked the body for {json}: {msg}");
         }
+    }
+
+    #[test]
+    fn cache_defaults_to_true_in_both_spellings() {
+        assert!(parse("T", r#""op://a/b/c""#).cache());
+        assert!(parse("T", r#"{"provider":"op","ref":"a/b/c"}"#).cache());
+        assert!(SecretRef::new("T", "op", "a/b/c").unwrap().cache());
+        assert!(!parse("T", r#"{"provider":"op","ref":"a/b/c","cache":false}"#).cache());
+    }
+
+    #[test]
+    fn cache_never_lands_in_options() {
+        let parsed = parse(
+            "T",
+            r#"{"provider":"op","ref":"a/b/c","cache":false,"account":"x"}"#,
+        );
+        let built = SecretRef::new("T", "op", "a/b/c")
+            .unwrap()
+            .with_option("account", serde_json::json!("x"))
+            .with_cache(false);
+        assert_eq!(parsed, built);
+        assert!(parsed.option("cache").is_none());
     }
 }

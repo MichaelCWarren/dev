@@ -15,10 +15,14 @@
 //! bug.
 
 pub mod discovery;
+pub mod fallback;
+pub mod fallback_state;
+pub mod fallback_use;
 pub mod file;
 pub mod provider;
 pub mod providers;
 pub mod reference;
+pub mod settings;
 pub mod up_store;
 pub mod validate;
 
@@ -26,6 +30,8 @@ pub mod validate;
 pub use discovery::{
     find_secrets_file, find_secrets_file_in, load_secrets_in, secrets_path_beside,
 };
+#[allow(unused_imports)]
+pub use fallback_use::{FallbackReport, FallbackUse, Resolution};
 #[allow(unused_imports)]
 pub use file::SecretsFile;
 #[allow(unused_imports)]
@@ -35,6 +41,8 @@ pub use provider::{
 };
 #[allow(unused_imports)]
 pub use reference::{ResolveTime, SecretRef};
+#[allow(unused_imports)]
+pub use settings::{DEFAULT_OP_TIMEOUT, SecretSettings};
 #[allow(unused_imports)]
 pub use validate::{ValidatedSecrets, validate_secrets_at, validate_secrets_for_config};
 

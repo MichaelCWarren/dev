@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::cmux::{BUILD_KEY, BUILD_STYLE, Cmux, StatusGuard};
-use crate::commands::print_warnings;
+use crate::commands::{print_warnings, provider_registry_in};
 use crate::devcontainer::compose::{compose_recipe_config_in, materialize_recipe_directory_in};
 use crate::devcontainer::config::MountSpec;
 use crate::devcontainer::effective::{
@@ -18,10 +18,14 @@ use crate::devcontainer::hooklog::HookLog;
 use crate::devcontainer::run_args::{RUN_ARGS_OPTIONS_LABEL, ResolvedRunArgs};
 use crate::devcontainer::secrets::discovery::secrets_file_path_in;
 use crate::devcontainer::secrets::env_name_problem;
+use crate::devcontainer::secrets::fallback_state::{
+    FallbackRecord, RecordScope, RecordedTime, record_fallback_uses_in,
+};
 use crate::devcontainer::secrets::up_store::{clear_up_store, write_up_store};
 use crate::devcontainer::secrets::validate::{SecretOrigin, validate_secrets_at};
 use crate::devcontainer::secrets::{
-    ProviderRegistry, ResolveTime, SecretValue, ValidatedSecrets, validate_secrets_for_config,
+    FallbackReport, ProviderRegistry, ResolveTime, SecretValue, ValidatedSecrets,
+    validate_secrets_for_config,
 };
 use crate::devcontainer::uid;
 use crate::devcontainer::{
@@ -290,7 +294,8 @@ pub(crate) async fn run_with_runtime(
     secrets_override: Option<&Path>,
     cmux: &Cmux,
 ) -> anyhow::Result<()> {
-    let providers = ProviderRegistry::with_builtins(workspace);
+    let dev_home = DevHome::current();
+    let providers = provider_registry_in(&dev_home, workspace, &mut std::io::stderr());
     run_with_runtime_with_providers(
         workspace,
         runtime,
@@ -304,7 +309,7 @@ pub(crate) async fn run_with_runtime(
         no_base,
         secrets_override,
         &providers,
-        &DevHome::current(),
+        &dev_home,
         cmux,
         &mut std::io::stderr(),
     )
@@ -725,7 +730,7 @@ pub(crate) async fn run_with_runtime_with_providers(
     // `create` and `up` entries resolve here in one call, so there is one
     // prompt per `dev up`. `create` values reach the container env; `up` values
     // go to the in-container store and the hooks.
-    let resolved_secrets = resolve_create_and_up_secrets(&secrets, providers).await?;
+    let resolved_secrets = resolve_create_and_up_secrets(&secrets, providers, warnings_out).await?;
 
     let effective_user =
         resolve_remote_user(runtime, &final_image, config.remote_user.as_deref()).await?;
@@ -870,6 +875,12 @@ pub(crate) async fn run_with_runtime_with_providers(
     pill.phase("up: creating container", BUILD_STYLE);
     eprintln!("Creating container '{name}'...");
     let container_id = runtime.create_container(&container_config).await?;
+    record_fallback(
+        resolved_secrets.fallback,
+        RecordScope::Creating,
+        (dev_home, workspace),
+        warnings_out,
+    );
 
     pill.phase("up: starting container", BUILD_STYLE);
     eprintln!("Starting container '{name}'...");
@@ -1005,7 +1016,13 @@ async fn reuse_running_container(
 ) -> anyhow::Result<()> {
     let (user, _) = settle_container(ctx, container).await?;
     print_warnings(warnings_out, reuse_drift_warnings(ctx, container).await);
-    let up = resolve_up_secrets(ctx.secrets, ctx.providers).await?;
+    let up = resolve_up_secrets(
+        ctx.secrets,
+        ctx.providers,
+        (ctx.dev_home, ctx.workspace),
+        warnings_out,
+    )
+    .await?;
     let store = HeldStoreWrite::attempt_or_clear(
         &ctx.store_target(container),
         ctx.secrets,
@@ -1038,7 +1055,13 @@ async fn restart_stopped_container(
 ) -> anyhow::Result<()> {
     pill.phase("up: starting container", BUILD_STYLE);
     println!("Starting existing container '{}'...", container.name);
-    let up = resolve_up_secrets(ctx.secrets, ctx.providers).await?;
+    let up = resolve_up_secrets(
+        ctx.secrets,
+        ctx.providers,
+        (ctx.dev_home, ctx.workspace),
+        warnings_out,
+    )
+    .await?;
     ctx.runtime.start_container(&container.id).await?;
     let (user, workspace_folder) = settle_container(ctx, container).await?;
     print_warnings(warnings_out, reuse_drift_warnings(ctx, container).await);
@@ -1250,6 +1273,9 @@ struct CreateAndUpSecrets {
     create: Vec<(String, SecretValue)>,
     /// Stored in the container and handed to the hooks, never put in its env.
     up: Vec<(String, SecretValue)>,
+    /// Which keys came from the fallback. Written only once the container
+    /// exists, because they replace every record the old container left.
+    fallback: Vec<FallbackRecord>,
 }
 
 /// Resolve every `create` and `up` entry in one provider call, so a creating
@@ -1258,6 +1284,7 @@ struct CreateAndUpSecrets {
 async fn resolve_create_and_up_secrets(
     secrets: &ValidatedSecrets,
     providers: &ProviderRegistry,
+    warnings_out: &mut (dyn Write + Send),
 ) -> anyhow::Result<CreateAndUpSecrets> {
     let refs: Vec<_> = secrets
         .entries_at(ResolveTime::Create)
@@ -1268,12 +1295,18 @@ async fn resolve_create_and_up_secrets(
         .entries_at(ResolveTime::Up)
         .map(|r| r.key())
         .collect();
-    let (up, create) = providers
-        .resolve_all(&refs)
-        .await?
+    let resolution = providers.resolve_all(&refs).await?;
+    print_warnings(warnings_out, resolution.report.warnings());
+    let fallback = fallback_records(&resolution.report, &up_keys);
+    let (up, create) = resolution
+        .values
         .into_iter()
         .partition(|(key, _)| up_keys.contains(key.as_str()));
-    Ok(CreateAndUpSecrets { create, up })
+    Ok(CreateAndUpSecrets {
+        create,
+        up,
+        fallback,
+    })
 }
 
 /// Resolve only the `up` entries, for a `dev up` that reuses a container and so
@@ -1282,11 +1315,61 @@ async fn resolve_create_and_up_secrets(
 async fn resolve_up_secrets(
     secrets: &ValidatedSecrets,
     providers: &ProviderRegistry,
+    (dev_home, workspace): (&DevHome, &Path),
+    warnings_out: &mut (dyn Write + Send),
 ) -> anyhow::Result<Vec<(String, SecretValue)>> {
     let refs: Vec<_> = secrets.entries_at(ResolveTime::Up).cloned().collect();
-    Ok(providers.resolve_all(&refs).await?)
+    let up_keys: HashSet<&str> = refs.iter().map(|r| r.key()).collect();
+    let resolution = providers.resolve_all(&refs).await?;
+    print_warnings(warnings_out, resolution.report.warnings());
+    record_fallback(
+        fallback_records(&resolution.report, &up_keys),
+        RecordScope::Reusing,
+        (dev_home, workspace),
+        warnings_out,
+    );
+    Ok(resolution.values)
 }
 
+/// Which keys this `dev up` took from the fallback. A use is an `up` record
+/// when its key is in `up_keys`, else a `create` one.
+fn fallback_records(report: &FallbackReport, up_keys: &HashSet<&str>) -> Vec<FallbackRecord> {
+    report
+        .uses
+        .iter()
+        .map(|used| FallbackRecord {
+            key: used.key.clone(),
+            provider: used.provider.clone(),
+            saved_at: used.saved_at,
+            resolve: if up_keys.contains(used.key.as_str()) {
+                RecordedTime::Up
+            } else {
+                RecordedTime::Create
+            },
+        })
+        .collect()
+}
+
+/// Records `records` so `dev status` can show them. Runs even with none,
+/// which is what clears stale records. A write failure is a warning: the up
+/// itself did not fail.
+fn record_fallback(
+    records: Vec<FallbackRecord>,
+    scope: RecordScope,
+    (dev_home, workspace): (&DevHome, &Path),
+    warnings_out: &mut (dyn Write + Send),
+) {
+    if let Err(error) =
+        record_fallback_uses_in(dev_home, &workspace_hash(workspace), scope, records)
+    {
+        print_warnings(
+            warnings_out,
+            [format!(
+                "Warning: could not record which secrets came from the fallback: {error}"
+            )],
+        );
+    }
+}
 /// The container an `up` store goes into.
 struct UpStoreTarget<'a> {
     runtime: &'a dyn ContainerRuntime,
@@ -2646,7 +2729,13 @@ async fn set_up_compose_container(
     pill: &mut StatusGuard,
     warnings_out: &mut (dyn Write + Send),
 ) -> anyhow::Result<()> {
-    let up_env = resolve_up_secrets(setup.secrets, setup.providers).await?;
+    let up_env = resolve_up_secrets(
+        setup.secrets,
+        setup.providers,
+        (setup.dev_home, setup.workspace),
+        warnings_out,
+    )
+    .await?;
     let target = UpStoreTarget {
         runtime: setup.runtime,
         container_id: setup.container_id,
@@ -2655,35 +2744,42 @@ async fn set_up_compose_container(
     };
     let store =
         HeldStoreWrite::attempt_or_clear(&target, setup.secrets, &up_env, warnings_out).await;
-    let steps = async {
-        run_compose_hooks(setup, owed, &up_env, pill).await?;
-        if let Some(ref dotfiles) = setup.config.dotfiles {
-            pill.phase("up: installing dotfiles", BUILD_STYLE);
-            install_dotfiles(
-                setup.runtime,
-                setup.container_id,
-                dotfiles,
-                setup.remote_user,
-            )
-            .await?;
-        }
-        register_routes(setup.workspace, setup.caddy_ports);
-        register_ssh_alias(
-            setup.ssh_alias,
-            setup.dev_home,
-            setup.workspace,
-            setup.runtime,
-            setup.container_id,
-            setup.remote_user,
-        )
-        .await;
-        anyhow::Ok(())
-    }
-    .await;
+    let steps = run_compose_steps(setup, owed, &up_env, pill).await;
     let ready = format!("Compose service '{}' is ready", setup.service);
     let short_id = &setup.container_id[..12.min(setup.container_id.len())];
     let detail = format!("(container {short_id})");
     store.finish(steps, pill, warnings_out, &ready, Some(&detail))
+}
+
+/// The hooks it is owed, dotfiles, routes and the ssh alias, in that order.
+async fn run_compose_steps(
+    setup: &ComposeSetup<'_>,
+    owed: ComposeHooks,
+    up_env: &[(String, SecretValue)],
+    pill: &mut StatusGuard,
+) -> anyhow::Result<()> {
+    run_compose_hooks(setup, owed, up_env, pill).await?;
+    if let Some(ref dotfiles) = setup.config.dotfiles {
+        pill.phase("up: installing dotfiles", BUILD_STYLE);
+        install_dotfiles(
+            setup.runtime,
+            setup.container_id,
+            dotfiles,
+            setup.remote_user,
+        )
+        .await?;
+    }
+    register_routes(setup.workspace, setup.caddy_ports);
+    register_ssh_alias(
+        setup.ssh_alias,
+        setup.dev_home,
+        setup.workspace,
+        setup.runtime,
+        setup.container_id,
+        setup.remote_user,
+    )
+    .await;
+    Ok(())
 }
 
 async fn run_compose_hooks(
@@ -3183,7 +3279,13 @@ mod tests {
     use crate::devcontainer::effective::load_effective_config_value;
     use crate::devcontainer::features::MergedCapabilities;
     use crate::devcontainer::run_args::{RUN_ARGS_OPTIONS_LABEL, ResolvedRunArgs};
+    use crate::devcontainer::secrets::fallback::{FakeFallbackStore, FallbackKey, fallback_key};
+    use crate::devcontainer::secrets::fallback_state::{
+        FallbackRecord, RecordScope, RecordedTime, read_fallback_state_in, record_fallback_uses_in,
+    };
+    use crate::devcontainer::secrets::fallback_use::format_local_time;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
+    use crate::devcontainer::secrets::reference::SecretRef;
     use crate::devcontainer::secrets::up_store::{
         is_up_store_clear, is_up_store_exec, is_up_store_write, up_store_key,
     };
@@ -3419,15 +3521,29 @@ mod tests {
     }
 
     fn validated_secrets_as(workspace: &TempDir, content: &str, compose: bool) -> ValidatedSecrets {
+        let fake = FakeProvider::answers_everything();
+        validated_secrets_against(
+            workspace,
+            content,
+            compose,
+            &registry_with(workspace, &fake),
+        )
+    }
+
+    fn validated_secrets_against(
+        workspace: &TempDir,
+        content: &str,
+        compose: bool,
+        providers: &ProviderRegistry,
+    ) -> ValidatedSecrets {
         let config_path = write_project_config(workspace, r#"{"image":"ubuntu:24.04"}"#);
         write_secrets_json(workspace, content);
-        let fake = FakeProvider::answers_everything();
         validate_secrets_for_config(
             &DevHome::at(workspace.path().join("dev-home")),
             &config_path,
             &VariableContext::with_default_folder(workspace.path(), None),
             compose,
-            &registry_with(workspace, &fake),
+            providers,
         )
         .expect("the fixture must parse and name a known provider")
     }
@@ -3607,10 +3723,31 @@ mod tests {
         owed: super::ComposeHooks,
         (dev_home, ssh_alias): (&DevHome, super::SshAliasPlan),
     ) -> (anyhow::Result<()>, String) {
+        compose_set_up_registry_in(
+            rt,
+            &registry_with(workspace, fake),
+            workspace,
+            (base, project),
+            config,
+            owed,
+            (dev_home, ssh_alias),
+        )
+        .await
+    }
+
+    /// [`compose_set_up_in`] with the provider registry supplied.
+    async fn compose_set_up_registry_in(
+        rt: &UpFakeRuntime,
+        providers: &ProviderRegistry,
+        workspace: &TempDir,
+        (base, project): (&str, &str),
+        config: &str,
+        owed: super::ComposeHooks,
+        (dev_home, ssh_alias): (&DevHome, super::SshAliasPlan),
+    ) -> (anyhow::Result<()>, String) {
         with_base(workspace.path(), base);
-        let secrets = validated_secrets_as(workspace, project, true);
+        let secrets = validated_secrets_against(workspace, project, true, providers);
         let config: DevcontainerConfig = serde_json::from_str(config).unwrap();
-        let providers = registry_with(workspace, fake);
         let setup = super::ComposeSetup {
             runtime: rt,
             container_id: "fake-id",
@@ -3621,7 +3758,7 @@ mod tests {
             remote_user: None,
             dev_home,
             secrets: &secrets,
-            providers: &providers,
+            providers,
             ssh_alias,
             caddy_ports: &[],
         };
@@ -4189,6 +4326,7 @@ mod tests {
     // image-based devcontainer.json so the create/start/readiness flow can be
     // exercised deterministically in CI (no container daemon).
 
+    use crate::util::naming::workspace_hash;
     use crate::util::paths::DevHome;
     use crate::util::workspace_labels;
     use std::sync::{Arc, Mutex};
@@ -7767,6 +7905,458 @@ mod tests {
         assert!(msg.contains("TOKEN"), "error should name the key: {msg}");
         assert!(!msg.contains("s3cr3t-fixture"), "{msg}");
         assert!(!rt.create_was_attempted());
+    }
+
+    const OP_REF: &str = "vault-sentinel/item/field";
+    const OP_REQUIRED: &str =
+        r#"{"version":1,"secrets":{"TOKEN":"op://vault-sentinel/item/field"}}"#;
+    const OP_OPTIONAL: &str = r#"{"version":1,"secrets":{"TOKEN":{"provider":"op","ref":"vault-sentinel/item/field","optional":true}}}"#;
+    const OP_UP_REQUIRED: &str = r#"{"version":1,"secrets":{"TOKEN":{"provider":"op","ref":"vault-sentinel/item/field","resolve":"up"}}}"#;
+    const SEEDED: &str = "seeded-sentinel";
+    const SAVED_AT: u64 = 1_782_000_000;
+
+    fn fallback_key_for(key: &str, provider: &str) -> FallbackKey {
+        fallback_key(&SecretRef::new(key, provider, OP_REF).unwrap())
+    }
+
+    fn seeded_op_store() -> FakeFallbackStore {
+        FakeFallbackStore::new().with_saved(fallback_key_for("TOKEN", "op"), SEEDED, SAVED_AT)
+    }
+
+    fn registry_with_fallback(
+        workspace: &TempDir,
+        fake: &FakeProvider,
+        store: &FakeFallbackStore,
+    ) -> ProviderRegistry {
+        registry_with(workspace, fake).with_fallback(Box::new(store.clone()))
+    }
+
+    fn fallback_lines(warnings: &str) -> Vec<&str> {
+        warnings
+            .lines()
+            .filter(|line| line.contains("is using the value saved"))
+            .collect()
+    }
+
+    fn assert_fallback_warning(warnings: &str) {
+        let lines = fallback_lines(warnings);
+        assert_eq!(lines.len(), 1, "{warnings}");
+        let line = lines[0];
+        for part in ["TOKEN", "`op`", "op is not signed in"] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(line.contains(&format_local_time(SAVED_AT)), "{line}");
+        assert!(!line.contains(SEEDED), "{line}");
+        assert!(!line.contains("vault-sentinel"), "{line}");
+    }
+
+    /// Runs `dev up` for a fresh workspace with `secrets` and returns the
+    /// runtime, the result and the warnings it printed.
+    async fn up_with_fallback(
+        secrets: &str,
+        fake: &FakeProvider,
+        store: &FakeFallbackStore,
+    ) -> (UpFakeRuntime, anyhow::Result<()>, String) {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, secrets);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let providers = registry_with_fallback(&workspace, fake, store);
+        let rt = UpFakeRuntime::ok();
+        let (result, warnings) =
+            run_up_capturing_warnings(&rt, &workspace, &providers, &dev_home).await;
+        (rt, result, warnings)
+    }
+
+    #[tokio::test]
+    async fn up_saves_an_op_secret_that_resolved() {
+        let store = FakeFallbackStore::new();
+        let fake = FakeProvider::answering(&[("TOKEN", "live-sentinel")])
+            .named("op")
+            .supporting_fallback();
+        let (_rt, result, _) = up_with_fallback(OP_REQUIRED, &fake, &store).await;
+        result.unwrap();
+
+        assert_eq!(store.save_calls(), 1);
+        let saved = store.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[&fallback_key_for("TOKEN", "op")].value.expose(),
+            "live-sentinel"
+        );
+    }
+
+    #[tokio::test]
+    async fn up_uses_the_saved_value_when_op_fails_the_whole_batch() {
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let (rt, result, warnings) = up_with_fallback(OP_REQUIRED, &fake, &seeded_op_store()).await;
+        result.expect("the saved value stands in for the failed provider");
+
+        assert_eq!(
+            rt.created_config().env.get("TOKEN"),
+            Some(&SEEDED.to_string())
+        );
+        assert_fallback_warning(&warnings);
+    }
+
+    #[tokio::test]
+    async fn up_falls_back_for_an_optional_op_secret_too() {
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let (rt, result, warnings) = up_with_fallback(OP_OPTIONAL, &fake, &seeded_op_store()).await;
+        result.unwrap();
+
+        assert_eq!(
+            rt.created_config().env.get("TOKEN"),
+            Some(&SEEDED.to_string())
+        );
+        assert_fallback_warning(&warnings);
+    }
+
+    #[tokio::test]
+    async fn up_still_fails_a_required_op_secret_with_nothing_saved() {
+        let store = FakeFallbackStore::new();
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let (rt, result, _) = up_with_fallback(OP_REQUIRED, &fake, &store).await;
+
+        let msg = format!("{}", result.expect_err("nothing saved, so the key fails"));
+        assert!(msg.contains("TOKEN"), "{msg}");
+        assert!(msg.contains("op is not signed in"), "{msg}");
+        assert_eq!(store.load_calls(), 1);
+        assert!(!rt.create_was_attempted());
+    }
+
+    #[tokio::test]
+    async fn up_does_not_fall_back_on_a_per_key_failure() {
+        let required = r#"{"version":1,"secrets":{"PRESENT":"op://vault-sentinel/item/present","TOKEN":"op://vault-sentinel/item/field"}}"#;
+        let optional = r#"{"version":1,"secrets":{"PRESENT":"op://vault-sentinel/item/present","TOKEN":{"provider":"op","ref":"vault-sentinel/item/field","optional":true}}}"#;
+        let per_key = || {
+            FakeProvider::answering(&[("PRESENT", "p")])
+                .also_failing_for("TOKEN")
+                .named("op")
+                .supporting_fallback()
+        };
+
+        let store = seeded_op_store();
+        let (_rt, result, _) = up_with_fallback(required, &per_key(), &store).await;
+        let msg = format!("{}", result.expect_err("a per-key failure still fails"));
+        assert!(msg.contains("TOKEN"), "{msg}");
+        assert_eq!(store.load_calls(), 0);
+        let saved = store.saved();
+        assert_eq!(saved.len(), 2, "PRESENT saved beside the seeded TOKEN");
+        let token = &saved[&fallback_key_for("TOKEN", "op")];
+        assert_eq!(token.value.expose(), SEEDED, "TOKEN was not re-saved");
+
+        let store = seeded_op_store();
+        let (rt, result, warnings) = up_with_fallback(optional, &per_key(), &store).await;
+        result.unwrap();
+        assert!(!rt.created_config().env.contains_key("TOKEN"));
+        assert!(fallback_lines(&warnings).is_empty(), "{warnings}");
+        assert_eq!(store.load_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn up_never_saves_or_falls_back_for_cache_false() {
+        let secrets = r#"{"version":1,"secrets":{"TOKEN":{"provider":"op","ref":"vault-sentinel/item/field","cache":false}}}"#;
+
+        let store = seeded_op_store();
+        let answering = FakeProvider::answering(&[("TOKEN", "live-sentinel")])
+            .named("op")
+            .supporting_fallback();
+        let (_rt, result, _) = up_with_fallback(secrets, &answering, &store).await;
+        result.unwrap();
+        assert_eq!(store.save_calls(), 0);
+
+        let down = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let (_rt, result, _) = up_with_fallback(secrets, &down, &store).await;
+        result.expect_err("cache:false never falls back");
+        assert_eq!(store.load_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn up_never_saves_or_falls_back_for_a_non_op_provider() {
+        let secrets = r#"{"version":1,"secrets":{"TOKEN":"fake://vault-sentinel/item/field"}}"#;
+        let store = FakeFallbackStore::new().with_saved(
+            fallback_key_for("TOKEN", "fake"),
+            SEEDED,
+            SAVED_AT,
+        );
+
+        let answering = FakeProvider::answering(&[("TOKEN", "live-sentinel")]);
+        let (_rt, result, _) = up_with_fallback(secrets, &answering, &store).await;
+        result.unwrap();
+        assert_eq!(store.save_calls(), 0);
+
+        let down = FakeProvider::unavailable("fake is down");
+        let (_rt, result, _) = up_with_fallback(secrets, &down, &store).await;
+        result.expect_err("only op falls back");
+        assert_eq!(store.load_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn up_does_nothing_with_the_fallback_switched_off() {
+        let home = TempDir::new().unwrap();
+        write_base_config(&home, r#"{"secrets":{"fallback":false}}"#);
+        let dev_home = DevHome::at(home.path());
+        let store = seeded_op_store();
+
+        for (fake, secrets) in [
+            (
+                FakeProvider::answering(&[("TOKEN", "live-sentinel")])
+                    .named("op")
+                    .supporting_fallback(),
+                OP_REQUIRED,
+            ),
+            (
+                FakeProvider::unavailable("op is not signed in")
+                    .named("op")
+                    .supporting_fallback(),
+                OP_REQUIRED,
+            ),
+        ] {
+            let workspace = TempDir::new().unwrap();
+            write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+            write_secrets_json(&workspace, secrets);
+            let mut providers = crate::commands::provider_registry_with_store_in(
+                &dev_home,
+                workspace.path(),
+                Some(Box::new(store.clone())),
+                &mut std::io::sink(),
+            );
+            providers.register(Box::new(fake.clone()));
+            let _ =
+                run_up_capturing_warnings(&UpFakeRuntime::ok(), &workspace, &providers, &dev_home)
+                    .await;
+        }
+
+        assert_eq!((store.save_calls(), store.load_calls()), (0, 0));
+    }
+
+    async fn reuse_with_fallback(stopped: bool) -> (UpFakeRuntime, anyhow::Result<()>, String) {
+        let workspace = TempDir::new().unwrap();
+        let config_path = write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_UP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+        let rt = UpFakeRuntime::ok();
+        let rt = if stopped {
+            rt.already_stopped(workspace.path(), &config_path)
+        } else {
+            rt.already_running(workspace.path(), &config_path)
+        };
+        let (result, warnings) =
+            run_up_capturing_warnings(&rt, &workspace, &providers, &dev_home).await;
+        (rt, result, warnings)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn up_reusing_a_running_container_falls_back_and_warns() {
+        let (rt, result, warnings) = reuse_with_fallback(false).await;
+        result.unwrap();
+
+        assert_fallback_warning(&warnings);
+        assert!(
+            rt.execs()
+                .iter()
+                .any(|c| is_up_store_write(&c.0) && carries_value(c, SEEDED))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn up_restarting_a_stopped_container_falls_back_and_warns() {
+        let (rt, result, warnings) = reuse_with_fallback(true).await;
+        result.unwrap();
+
+        assert_fallback_warning(&warnings);
+        assert!(
+            rt.execs()
+                .iter()
+                .any(|c| is_up_store_write(&c.0) && carries_value(c, SEEDED))
+        );
+    }
+
+    fn recorded_in(dev_home: &DevHome, workspace: &TempDir) -> Vec<FallbackRecord> {
+        read_fallback_state_in(dev_home, &workspace_hash(workspace.path())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_creating_up_records_the_keys_that_came_from_the_fallback() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+
+        let (result, _) =
+            run_up_capturing_warnings(&UpFakeRuntime::ok(), &workspace, &providers, &dev_home)
+                .await;
+        result.unwrap();
+
+        assert_eq!(
+            recorded_in(&dev_home, &workspace),
+            [FallbackRecord {
+                key: "TOKEN".to_string(),
+                provider: "op".to_string(),
+                saved_at: SAVED_AT,
+                resolve: RecordedTime::Create,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_that_fails_after_resolve_leaves_the_records_alone() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let earlier = FallbackRecord {
+            key: "EARLIER".to_string(),
+            provider: "op".to_string(),
+            saved_at: 1,
+            resolve: RecordedTime::Create,
+        };
+        let hash = workspace_hash(workspace.path());
+        record_fallback_uses_in(&dev_home, &hash, RecordScope::Creating, vec![earlier]).unwrap();
+        let before = fs::read(dev_home.secret_fallback_state_file(&hash)).unwrap();
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+        let rt = UpFakeRuntime::failing(true, false);
+
+        let (result, warnings) =
+            run_up_capturing_warnings(&rt, &workspace, &providers, &dev_home).await;
+
+        let err = format!("{:#}", result.expect_err("the create fails"));
+        assert!(err.contains("create_container failed"), "{err}");
+        assert_fallback_warning(&warnings);
+        let after = fs::read(dev_home.secret_fallback_state_file(&hash)).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reusing_up_records_its_fallback_keys_as_up_records() {
+        let workspace = TempDir::new().unwrap();
+        let config_path = write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_UP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+        let rt = UpFakeRuntime::ok().already_running(workspace.path(), &config_path);
+
+        let (result, _) = run_up_capturing_warnings(&rt, &workspace, &providers, &dev_home).await;
+        result.unwrap();
+
+        let recorded = recorded_in(&dev_home, &workspace);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].resolve, RecordedTime::Up);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reusing_up_with_no_fallback_clears_the_up_records() {
+        let workspace = TempDir::new().unwrap();
+        let config_path = write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_UP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let stale = FallbackRecord {
+            key: "TOKEN".to_string(),
+            provider: "op".to_string(),
+            saved_at: SAVED_AT,
+            resolve: RecordedTime::Up,
+        };
+        record_fallback_uses_in(
+            &dev_home,
+            &workspace_hash(workspace.path()),
+            RecordScope::Creating,
+            vec![stale],
+        )
+        .unwrap();
+        let fake = FakeProvider::answering(&[("TOKEN", "live-sentinel")])
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &FakeFallbackStore::new());
+        let rt = UpFakeRuntime::ok().already_running(workspace.path(), &config_path);
+
+        let (result, _) = run_up_capturing_warnings(&rt, &workspace, &providers, &dev_home).await;
+        result.unwrap();
+
+        assert!(fake.calls() > 0, "the up entry must have been resolved");
+        assert_eq!(recorded_in(&dev_home, &workspace), []);
+    }
+
+    #[tokio::test]
+    async fn a_failed_state_write_warns_and_up_still_succeeds() {
+        let workspace = TempDir::new().unwrap();
+        write_project_config(&workspace, r#"{"image":"ubuntu:24.04"}"#);
+        write_secrets_json(&workspace, OP_REQUIRED);
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        fs::write(home.path().join("secret-fallback"), "not a directory").unwrap();
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+
+        let (result, warnings) =
+            run_up_capturing_warnings(&UpFakeRuntime::ok(), &workspace, &providers, &dev_home)
+                .await;
+
+        result.expect("a state write failure must not fail the up");
+        assert!(
+            warnings.contains("could not record which secrets came from the fallback"),
+            "{warnings}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_falls_back_and_warns() {
+        let workspace = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let dev_home = DevHome::at(home.path());
+        let fake = FakeProvider::unavailable("op is not signed in")
+            .named("op")
+            .supporting_fallback();
+        let providers = registry_with_fallback(&workspace, &fake, &seeded_op_store());
+        let rt = UpFakeRuntime::ok();
+        let (result, warnings) = compose_set_up_registry_in(
+            &rt,
+            &providers,
+            &workspace,
+            (r#"{"version":1,"secrets":{}}"#, OP_UP_REQUIRED),
+            r#"{"image":"ubuntu:24.04"}"#,
+            super::ComposeHooks::None,
+            (&dev_home, super::SshAliasPlan::LeaveAlone),
+        )
+        .await;
+        result.unwrap();
+
+        assert_fallback_warning(&warnings);
+        assert!(
+            rt.execs()
+                .iter()
+                .any(|c| is_up_store_write(&c.0) && carries_value(c, SEEDED))
+        );
     }
 
     /// Secrets are applied last, so they overwrite whatever the earlier env
