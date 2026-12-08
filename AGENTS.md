@@ -201,6 +201,12 @@
   the timer before the runtime first idles (take the delay before `accept`). Where it does not,
   split into one test per fact. Any test whose subject is a timeout must pin elapsed VIRTUAL
   time; asserting only the outcome passes with the timeout deleted.
+- Run the Linux suite on Apple silicon natively: `docker run --rm --platform linux/arm64
+  -v "$PWD":/src -w /src rust:1.98-bookworm cargo test`. Under x86_64 emulation (seen with
+  Rosetta) a spawn whose `execve` fails comes back as a child exiting 127, so the spawn-error
+  tests in `providers/exec.rs` and `providers/plugin.rs` fail with "exit 127", and an emulated
+  `dev` loses its "not on PATH" and `chmod +x` hints the same way. Building the x86_64 release
+  under emulation is unaffected; only its test results mislead.
 
 ## Maintaining this file
 
