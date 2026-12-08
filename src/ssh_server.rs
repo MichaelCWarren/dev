@@ -533,17 +533,9 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let bin_dir = base.path().join("it's 100% dev");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let exe = bin_dir.join("dev bin");
         let argv_file = base.path().join("argv");
-        std::fs::write(
-            &exe,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
-                argv_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!("echo \"$@\" >> '{}'\nexit 0", argv_file.display());
+        let exe = crate::util::fs::plant_script(&bin_dir, "dev bin", &body);
         let home = DevHome::at(base.path().join("home"));
         let (_keep, ws) = same_named_workspaces("proj", 1);
         let hash = workspace_hash(&ws[0]);

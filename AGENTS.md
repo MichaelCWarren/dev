@@ -207,6 +207,10 @@
   tests in `providers/exec.rs` and `providers/plugin.rs` fail with "exit 127", and an emulated
   `dev` loses its "not on PATH" and `chmod +x` hints the same way. Building the x86_64 release
   under emulation is unaffected; only its test results mislead.
+- A test that execs a file it wrote must write it with `util::fs::plant` or `plant_script`,
+  never `std::fs::write` plus `set_permissions`. A write descriptor in the test process leaks
+  into any child a parallel test forks, and Linux refuses to exec the file until that child
+  execs (ETXTBSY), so the in-process version fails a few percent of Linux runs.
 
 ## Maintaining this file
 
