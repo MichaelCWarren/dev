@@ -249,8 +249,7 @@ pub(crate) async fn session_secrets(
     let secrets = validate_secrets_for_config(
         dev_home,
         config_path,
-        workspace,
-        config.remote_user.as_deref(),
+        &config.declared_variable_context(workspace),
         config.is_compose(),
         registry,
     )?;
@@ -622,6 +621,7 @@ mod tests {
         CallerIo, ExecIo, ExecOptions, ExecTarget, Outcome, ScriptedSignals, ShellProbe,
         attend_command, exit_status, run_with_runtime,
     };
+    use crate::devcontainer::VariableContext;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
     use crate::devcontainer::secrets::up_store::{FakeUpStore, up_store_key};
     use crate::devcontainer::secrets::validate::with_base;
@@ -1832,6 +1832,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_secrets_follow_the_workspace_folder() {
+        let (workspace, config_path) = workspace_with_secrets(
+            r#"{"version":1,"secrets":{
+                "TOKEN":{"provider":"fake","ref":"${containerWorkspaceFolder}/token","resolve":"exec"}
+            }}"#,
+        );
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+        let provider = FakeProvider::answering(&[("TOKEN", "v")]);
+
+        run_command(workspace.path(), &runtime, &provider)
+            .await
+            .expect("dev exec should run the command");
+
+        assert_eq!(
+            provider.batches()[0][0].reference(),
+            "/srv/app/packages/api/token"
+        );
+    }
+
+    #[tokio::test]
     async fn the_unreadable_store_warning_carries_the_read_error() {
         let (workspace, config_path) = workspace_with_secrets(
             r#"{"version":1,"secrets":{
@@ -1843,8 +1863,7 @@ mod tests {
         let secrets = crate::devcontainer::secrets::validate::validate_secrets_for_config(
             &DevHome::at(workspace.path().join("dev-home")),
             &config_path,
-            workspace.path(),
-            None,
+            &VariableContext::with_default_folder(workspace.path(), None),
             false,
             &registry_with(workspace.path(), from_provider()),
         )
