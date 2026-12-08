@@ -73,3 +73,37 @@ pub(crate) fn lock_file(path: &Path, wait: LockWait) -> anyhow::Result<Option<st
     }
     Err(error).with_context(|| format!("locking {}", path.display()))
 }
+
+/// Writes a test fixture that may be exec'd, from a short-lived `sh` rather
+/// than from the test process. A write descriptor open here is copied into any
+/// child a parallel test forks, and until that child execs, Linux refuses to
+/// exec the file (ETXTBSY).
+#[cfg(test)]
+pub(crate) fn write_script(path: &Path, contents: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawning sh to write a fixture");
+    let mut stdin = writer.stdin.take().expect("piped stdin");
+    stdin.write_all(contents.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(
+        writer.wait().unwrap().success(),
+        "writing {}",
+        path.display()
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// An empty `#!/bin/sh` script at `dir/name`, for tests that only need
+/// something to find or spawn.
+#[cfg(test)]
+pub(crate) fn plant(dir: &Path, name: &str, mode: u32) -> std::path::PathBuf {
+    let path = dir.join(name);
+    write_script(&path, "#!/bin/sh\n", mode);
+    path
+}

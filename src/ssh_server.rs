@@ -535,15 +535,14 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         let exe = bin_dir.join("dev bin");
         let argv_file = base.path().join("argv");
-        std::fs::write(
+        crate::util::fs::write_script(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
                 argv_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let home = DevHome::at(base.path().join("home"));
         let (_keep, ws) = same_named_workspaces("proj", 1);
         let hash = workspace_hash(&ws[0]);

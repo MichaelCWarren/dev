@@ -434,8 +434,8 @@ fn waiting_notice(provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::fs::{plant, write_script};
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -467,8 +467,7 @@ mod tests {
     /// A `/bin/sh` fixture in `dir`, run with `workspace` as its cwd.
     fn plugin_in(dir: &Path, workspace: &Path, body: &str) -> PluginProvider {
         let path = dir.join("dev-secret-vault");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
         PluginProvider::new(binary(path), workspace)
     }
 
@@ -733,9 +732,7 @@ cat >/dev/null"#
     #[tokio::test]
     async fn non_executable_plugin_names_the_path() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("dev-secret-vault");
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = plant(dir.path(), "dev-secret-vault", 0o644);
         let provider = PluginProvider::new(binary(path.clone()), dir.path());
 
         let err = provider

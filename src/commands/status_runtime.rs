@@ -2573,16 +2573,11 @@ mod tests {
     /// A stand-in for the host's `ssh` that notes its pid and arguments
     /// beside itself, then runs `body`.
     fn stub_ssh(dir: &Path, body: &str) -> SystemSsh {
-        use std::os::unix::fs::PermissionsExt;
         let program = dir.join("ssh");
-        std::fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\necho $$ > \"$0.pid\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n{body}\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho $$ > \"$0.pid\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n{body}\n"
+        );
+        crate::util::fs::write_script(&program, &script, 0o755);
         SystemSsh { program }
     }
 

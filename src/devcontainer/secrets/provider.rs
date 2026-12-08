@@ -767,6 +767,7 @@ impl SecretProvider for FakeProvider {
 mod tests {
     use super::super::fallback::FakeFallbackStore;
     use super::*;
+    use crate::util::fs::{plant, write_script};
     use std::ffi::OsString;
     use tempfile::TempDir;
 
@@ -798,20 +799,10 @@ mod tests {
         registry
     }
 
-    fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        path
-    }
-
     /// An executable `/bin/sh` fixture, for the tests that reach the plugin arm.
     fn plant_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
         path
     }
 

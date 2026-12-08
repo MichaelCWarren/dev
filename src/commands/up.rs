@@ -10816,12 +10816,6 @@ mod tests {
             .unwrap()
     }
 
-    fn write_executable(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\nlast:x:1001:1001::/home/last:/bin/sh";
 
     #[test]
@@ -10850,9 +10844,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let passwd = tmp.path().join("passwd");
         fs::write(&passwd, PASSWD).unwrap();
-        write_executable(
+        crate::util::fs::write_script(
             &tmp.path().join("getent"),
             "#!/bin/sh\n[ \"$1 $2\" = 'passwd 1000' ] && echo 'ldapuser:*:1000:1000::/home/l:/bin/sh'\n",
+            0o755,
         );
 
         let found = run_login_lookup(tmp.path(), &passwd, "1000");

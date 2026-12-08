@@ -1303,8 +1303,7 @@ mod session_script_tests {
 
         fn fake_sshd(&self, body: &str) -> PathBuf {
             let path = self.tmp.path().join("fake-sshd");
-            std::fs::write(&path, format!("{FAKE_SSHD_PRELUDE}{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::util::fs::write_script(&path, &format!("{FAKE_SSHD_PRELUDE}{body}\n"), 0o755);
             path
         }
 

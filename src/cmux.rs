@@ -556,19 +556,9 @@ impl Runner for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::fs::{plant, write_script};
     use std::ffi::OsStr;
     use std::os::unix::net::UnixListener;
-
-    /// Writes a `#!/bin/sh` fixture at `dir/name` with the given mode. Copies
-    /// the shape of `provider.rs`'s `plant`, local here because that one is
-    /// private to its own module.
-    fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        path
-    }
 
     fn env_with(
         surface: Option<&str>,
@@ -797,17 +787,12 @@ mod tests {
     /// A `#!/bin/sh` fixture that appends its whole argv to `log` as one
     /// line and exits `code`, so a test can read back what was spawned.
     fn plant_recorder(dir: &Path, log: &Path, code: i32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("recording-cmux");
-        std::fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit {code}\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit {code}\n",
+            log.display()
+        );
+        write_script(&path, &body, 0o755);
         path
     }
 
