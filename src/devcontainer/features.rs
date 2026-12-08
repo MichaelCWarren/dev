@@ -186,8 +186,8 @@ fn target_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
 /// Claim the first free `features/slot-<n>` under `root`, empty it, and return
 /// it with the exclusive lock on `slot-<n>.lock` that keeps it claimed while
 /// the file stays open. Concurrent processes take different slots, so none
-/// empties another's, and there are never more slots than processes that ran
-/// at once.
+/// empties another's. Slots stay about as many as processes that ran at once;
+/// a forked child's brief copy of a released lock can push a claim one higher.
 #[cfg(test)]
 fn claim_test_home(root: &std::path::Path) -> (PathBuf, std::fs::File) {
     let slots = root.join("features");
@@ -1483,22 +1483,25 @@ mod tests {
             slots.join("slot-0/kept").exists(),
             "a held slot is left alone"
         );
-
-        drop((lock, other));
-        let (home, _lock) = reclaim_first_slot(root.path());
-        assert_eq!(home, slots.join("slot-0"), "a released slot is reused");
-        assert!(!home.join("kept").exists(), "and emptied");
+        // Counted before the drop: no forked copy of a released lock exists yet.
         let dirs = std::fs::read_dir(&slots)
             .unwrap()
             .flatten()
             .filter(|e| e.path().is_dir())
             .count();
-        assert_eq!(dirs, 2);
+        assert_eq!(dirs, 2, "skipping a slot makes exactly one new one");
+
+        drop((lock, other));
+        let (home, _lock) = reclaim_first_slot(root.path());
+        assert_eq!(home, slots.join("slot-0"), "a released slot is reused");
+        assert!(home.is_dir() && !home.join("kept").exists(), "and emptied");
     }
 
     /// A child forked by a parallel test holds a copy of every open descriptor
     /// until its exec closes it, and the copy keeps the flock. So a slot just
-    /// released can look held for a moment; give it until the deadline.
+    /// released can look held for a moment; give it until the deadline. An
+    /// attempt in that moment may claim, and create, a higher slot, so reuse
+    /// is judged by the slot this returns, never by counting slot folders.
     fn reclaim_first_slot(root: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
