@@ -39,6 +39,15 @@ pub(crate) fn exit_as_signalled(signal: i32) -> ! {
     std::process::exit(128 + signal)
 }
 
+/// Start catching the signal `kind`, called `name` in the error. The error is
+/// the bare message, so each caller keeps the error type it always reported.
+pub(crate) fn watch_signal(
+    kind: tokio::signal::unix::SignalKind,
+    name: &str,
+) -> Result<tokio::signal::unix::Signal, String> {
+    tokio::signal::unix::signal(kind).map_err(|e| format!("watch {name}: {e}"))
+}
+
 /// Wait for `child` to exit, giving up after `timeout`. `None` means it was
 /// still running (or could not be polled) when the deadline passed.
 pub(crate) fn wait_bounded(

@@ -554,6 +554,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_default_raw_and_piped_execs_decline_before_anything_starts() {
+        let runtime = MinimalFakeRuntime;
+        let runtime: &dyn ContainerRuntime = &runtime;
+        let stdio = crate::runtime::PipedStdio {
+            stdin: None,
+            stdout: Box::new(tokio::io::sink()),
+            stderr: Box::new(tokio::io::sink()),
+            unrecorded: None,
+        };
+
+        let raw = runtime
+            .exec_interactive_raw("c1", &[], None, None, &[], None)
+            .await
+            .expect_err("the default declines");
+        let piped = runtime
+            .exec_piped("c1", &[], None, None, &[], stdio)
+            .await
+            .expect_err("the default declines");
+
+        for (kind, err) in [("raw", raw), ("piped", piped)] {
+            assert!(err.never_started(), "{kind}: {err:?}");
+            assert!(
+                err.to_string()
+                    .contains("is not supported by the fake runtime"),
+                "{kind}: {err}"
+            );
+        }
+    }
+
     /// Fails if podman is ever routed through the Docker flavor table.
     #[tokio::test]
     async fn podman_names_its_own_host_alias() {

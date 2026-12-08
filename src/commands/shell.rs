@@ -2,11 +2,12 @@ use std::path::Path;
 
 use crate::cmux::agent;
 use crate::cmux::{Cmux, SESSION_PILL_STYLE, SHELL_KEY, StatusGuard};
-use crate::commands::exec::session_secrets;
+use crate::commands::exec::{ExitSignals, SignalSource, session_secrets};
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
 use crate::devcontainer::variables::default_container_workspace_folder;
+use crate::error::DevError;
 use crate::runtime::{
     ContainerInfo, ContainerRuntime, detect_runtime, find_running_container, resolve_remote_user,
 };
@@ -77,8 +78,8 @@ pub(crate) async fn run_with_runtime(
     .await?;
 
     // Held across the session: dropping it aborts the listener, and
-    // `attend_session` returns on both its own exit and a signal, so there is
-    // no path out of here that leaves a port open.
+    // `attend_session` returns on its own exit, an error and a signal, so there
+    // is no path out of here that leaves a port open.
     let relay = start_agent_relay(config, cmux, runtime, &container, user.as_deref()).await;
     if let Some(relay) = &relay {
         secrets.extend(relay.env());
@@ -89,16 +90,17 @@ pub(crate) async fn run_with_runtime(
     let host = session::host_identity().await;
     let pill_ctx =
         SessionPillContext::new(workspace, runtime, &container, user.as_deref(), host.pid);
+    // Before the entry paint, so a failure here leaves nothing to repaint.
+    let signals = ExitSignals::watch()?;
     paint_session_pill(pill_enabled, &pill_ctx, true, &mut pill).await;
     let cmd = session_command(&shell_cmd, &workdir, &host);
     let exit_code = attend_session(
-        runtime,
-        &container.id,
+        &pill_ctx,
         &cmd,
-        user.as_deref(),
         &workdir,
-        host.pid,
         &secrets,
+        signals,
+        &mut std::io::stderr(),
     )
     .await;
     paint_session_pill(pill_enabled, &pill_ctx, false, &mut pill).await;
@@ -147,7 +149,8 @@ pub(crate) fn resolve_workdir(
 }
 
 /// The pieces of a `dev shell` session that stay the same between painting
-/// the pill on entry and again after `attend_session` returns.
+/// the pill on entry and again after `attend_session` returns, which also
+/// reads it to hang up its own session.
 struct SessionPillContext<'a> {
     workspace: &'a Path,
     runtime: &'a dyn ContainerRuntime,
@@ -343,49 +346,53 @@ fn session_command(shell_cmd: &str, workdir: &str, host: &HostIdentity) -> Vec<S
 /// The Podman runtime runs `podman exec` as a child on a pty `dev` owns, so this
 /// applies there too: dropping the future kills the podman client, and the
 /// container-side exec it leaves behind is what the release by marker hangs up.
+/// An error from the exec is released too, unless it never started, because a
+/// broken stream mid-session leaves the shell running with nothing attached.
 async fn attend_session(
-    runtime: &dyn ContainerRuntime,
-    container_id: &str,
+    ctx: &SessionPillContext<'_>,
     cmd: &[String],
-    user: Option<&str>,
     workdir: &str,
-    host_pid: u32,
     secrets: &[(String, SecretValue)],
+    mut signals: impl SignalSource,
+    warnings: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<i32> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let watch = |kind: SignalKind, name: &str| {
-        signal(kind).map_err(|e| anyhow::anyhow!("watch {name}: {e}"))
-    };
-    let mut hangup = watch(SignalKind::hangup(), "SIGHUP")?;
-    let mut terminate = watch(SignalKind::terminate(), "SIGTERM")?;
-    let mut interrupt = watch(SignalKind::interrupt(), "SIGINT")?;
-
-    let mut exec = runtime.exec_interactive(container_id, cmd, user, Some(workdir), secrets);
-    let signalled = tokio::select! {
-        // A session that ended on its own has nothing left to hang up, but its
-        // record outlives it: the login shell `exec`s, so nothing of `dev`'s is
-        // left in the container to clear it. Doing that here rather than
-        // leaving it for the next read keeps a closed shell from showing up as
-        // an abandoned one in the meantime.
+    let mut exec =
+        ctx.runtime
+            .exec_interactive(&ctx.container.id, cmd, ctx.user, Some(workdir), secrets);
+    // Closing the terminal is the common case, and the one that leaves no
+    // other trace: the tty's foreground group is hung up, `dev` included.
+    let signal = tokio::select! {
         exited = &mut exec => {
-            let code = exited?;
-            session::release_own_sessions(runtime, container_id, user, host_pid).await;
-            return Ok(code);
+            // A session that ended on its own has nothing left to hang up, but
+            // its record outlives it: the login shell `exec`s, so nothing of
+            // `dev`'s is left in the container to clear it. Doing that here
+            // keeps a closed shell from showing up as an abandoned one.
+            if DevError::may_have_started(&exited) {
+                release_own_session(ctx, warnings).await;
+            }
+            return exited.map_err(Into::into);
         }
-        // Closing the terminal is the common case, and the one that leaves no
-        // other trace: the tty's foreground group is hung up, `dev` included.
-        _ = hangup.recv() => libc::SIGHUP,
-        _ = terminate.recv() => libc::SIGTERM,
-        // A raw terminal delivers Ctrl-C to the container as a byte, so this is
-        // only ever an explicit signal — which must still end the session.
-        _ = interrupt.recv() => libc::SIGINT,
+        signal = signals.next() => signal,
     };
 
     drop(exec);
-    session::release_own_sessions(runtime, container_id, user, host_pid).await;
+    release_own_session(ctx, warnings).await;
     // The status a shell reports for a signalled process.
-    Ok(128 + signalled)
+    Ok(128 + signal)
+}
+
+async fn release_own_session(
+    ctx: &SessionPillContext<'_>,
+    warnings: &mut (dyn std::io::Write + Send),
+) {
+    session::release_own_sessions_bounded(
+        ctx.runtime,
+        &ctx.container.id,
+        ctx.user,
+        ctx.own_host_pid,
+        warnings,
+    )
+    .await;
 }
 
 /// Wrap a value the caller supplied so the guest's shell reads it as one word.
@@ -405,10 +412,11 @@ fn single_quoted(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostIdentity, SessionPill, pill_value, run_with_runtime, session_command,
-        session_pill_action, single_quoted,
+        HostIdentity, SessionPill, SessionPillContext, attend_session, pill_value,
+        run_with_runtime, session_command, session_pill_action, single_quoted,
     };
     use crate::cmux::Cmux;
+    use crate::commands::exec::{ScriptedSignals, bounded_by_twice_the_budget};
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
     use crate::devcontainer::secrets::up_store::FakeUpStore;
     use crate::devcontainer::secrets::{SecretValue, expose, secrets_json};
@@ -417,6 +425,7 @@ mod tests {
         AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
         ExecResult, ImageMetadata,
     };
+    use crate::session::RELEASE_BUDGET;
     use crate::util::paths::DevHome;
     use crate::util::{workspace_folder_name, workspace_labels};
     use std::collections::HashMap;
@@ -444,6 +453,15 @@ mod tests {
         Vec<(String, String)>,
     );
 
+    /// How the fake's interactive session ends.
+    #[derive(Clone)]
+    enum SessionEnd {
+        Exits,
+        Holds,
+        Breaks,
+        NeverStarts,
+    }
+
     struct ShellFakeRuntime {
         containers: Vec<ContainerInfo>,
         sessions: Arc<Mutex<Vec<SessionCall>>>,
@@ -459,6 +477,9 @@ mod tests {
         /// The same hiccup, but before the session runs, so the entry paint
         /// reads nothing and the exit paint reads cleanly.
         machinery_fails_before_session: bool,
+        /// Session reads never answer once the interactive session has run.
+        machinery_hangs_after_session: bool,
+        session_end: SessionEnd,
         session_started: Arc<AtomicBool>,
         store: FakeUpStore,
     }
@@ -480,6 +501,8 @@ mod tests {
                 machinery_reply: None,
                 machinery_fails_after_session: false,
                 machinery_fails_before_session: false,
+                machinery_hangs_after_session: false,
+                session_end: SessionEnd::Exits,
                 session_started: Arc::new(AtomicBool::new(false)),
                 store: FakeUpStore::default(),
             }
@@ -507,6 +530,26 @@ mod tests {
 
         fn failing_machinery_before_the_session(mut self) -> Self {
             self.machinery_fails_before_session = true;
+            self
+        }
+
+        fn hanging_machinery_after_the_session(mut self) -> Self {
+            self.machinery_hangs_after_session = true;
+            self
+        }
+
+        fn holding_the_session(mut self) -> Self {
+            self.session_end = SessionEnd::Holds;
+            self
+        }
+
+        fn failing_the_session(mut self) -> Self {
+            self.session_end = SessionEnd::Breaks;
+            self
+        }
+
+        fn refusing_the_session(mut self) -> Self {
+            self.session_end = SessionEnd::NeverStarts;
             self
         }
 
@@ -594,6 +637,9 @@ mod tests {
             {
                 return Box::pin(async { Err(DevError::Runtime("session read failed".into())) });
             }
+            if machinery && self.machinery_hangs_after_session && started {
+                return Box::pin(std::future::pending());
+            }
             let stdout = if machinery {
                 self.machinery_reply.clone().unwrap_or_default()
             } else {
@@ -623,7 +669,17 @@ mod tests {
                 workdir.map(str::to_string),
                 expose(env),
             ));
-            Box::pin(async { Ok(0) })
+            let end = self.session_end.clone();
+            Box::pin(async move {
+                match end {
+                    SessionEnd::Exits => Ok(0),
+                    SessionEnd::Holds => std::future::pending().await,
+                    SessionEnd::Breaks => Err(DevError::Runtime("session stream broke".into())),
+                    SessionEnd::NeverStarts => Err(DevError::not_started(DevError::Runtime(
+                        "session stream broke".into(),
+                    ))),
+                }
+            })
         }
 
         fn inspect_container(&self, _id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -1286,5 +1342,114 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    /// Runs `attend_session` against `runtime`, returning its result, the
+    /// warnings it wrote and the virtual time it took.
+    async fn attend(
+        runtime: &ShellFakeRuntime,
+        script: &[(std::time::Duration, i32)],
+    ) -> (anyhow::Result<i32>, String, std::time::Duration) {
+        let ctx = SessionPillContext::new(
+            Path::new("/ws"),
+            runtime,
+            &runtime.containers[0],
+            None,
+            4131,
+        );
+        let mut warnings: Vec<u8> = Vec::new();
+        let start = tokio::time::Instant::now();
+        let result = bounded_by_twice_the_budget(attend_session(
+            &ctx,
+            &["sh".to_string()],
+            "/ws",
+            &[],
+            ScriptedSignals::after(script),
+            &mut warnings,
+        ))
+        .await;
+        (
+            result,
+            String::from_utf8(warnings).unwrap(),
+            start.elapsed(),
+        )
+    }
+
+    fn fake_runtime() -> (TempDir, ShellFakeRuntime) {
+        let (workspace, config_path) = workspace_with(None);
+        let runtime = ShellFakeRuntime::running_for(workspace.path(), &config_path);
+        (workspace, runtime)
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_after_the_session_is_warned_about() {
+        let (_workspace, runtime) = fake_runtime();
+        let runtime = runtime.failing_machinery_after_the_session();
+
+        let (result, warnings, _) = attend(&runtime, &[]).await;
+
+        assert_eq!(result.unwrap(), 0);
+        assert!(
+            warnings.starts_with("Warning: could not hang up"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("session read failed"), "{warnings}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_hangs_after_the_session_is_given_up_at_its_budget() {
+        let (_workspace, runtime) = fake_runtime();
+        let runtime = runtime.hanging_machinery_after_the_session();
+
+        let (result, warnings, elapsed) = attend(&runtime, &[]).await;
+
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(elapsed, RELEASE_BUDGET);
+        assert!(warnings.starts_with("Warning: gave up"), "{warnings}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_releases_within_its_budget_and_ends_128_plus_the_signal() {
+        const SIGNAL_AT: std::time::Duration = std::time::Duration::from_millis(10);
+        let (_workspace, runtime) = fake_runtime();
+        let runtime = runtime
+            .holding_the_session()
+            .hanging_machinery_after_the_session();
+
+        let (result, warnings, elapsed) = attend(&runtime, &[(SIGNAL_AT, libc::SIGHUP)]).await;
+
+        assert_eq!(result.unwrap(), 128 + libc::SIGHUP);
+        assert_eq!(elapsed, SIGNAL_AT + RELEASE_BUDGET);
+        assert!(warnings.starts_with("Warning: gave up"), "{warnings}");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_errors_is_released_before_the_error_is_returned() {
+        let (_workspace, runtime) = fake_runtime();
+        let runtime = runtime.failing_the_session();
+
+        let (result, _, _) = attend(&runtime, &[]).await;
+
+        let error = result.expect_err("the session error is returned");
+        assert!(
+            error.to_string().contains("session stream broke"),
+            "{error}"
+        );
+        assert_eq!(runtime.session_execs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_never_started_is_not_released() {
+        let (_workspace, runtime) = fake_runtime();
+        let runtime = runtime.refusing_the_session();
+
+        let (result, _, _) = attend(&runtime, &[]).await;
+
+        let error = result.expect_err("the session error is returned");
+        assert!(
+            error.to_string().contains("session stream broke"),
+            "{error}"
+        );
+        assert_eq!(runtime.session_execs().len(), 0);
     }
 }

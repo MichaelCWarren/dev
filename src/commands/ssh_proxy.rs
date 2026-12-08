@@ -254,7 +254,7 @@ impl Connection<'_> {
     /// Runs as the container user so every file is theirs. File contents
     /// travel only in this exec's env, the channel `dev exec` already trusts
     /// with secrets.
-    async fn run_session(&self, client: PipedStdio) -> anyhow::Result<i32> {
+    async fn run_session(&self, client: PipedStdio) -> Result<i32, DevError> {
         let session = self.session;
         let cmd = vec![
             "/bin/sh".to_string(),
@@ -271,16 +271,9 @@ impl Connection<'_> {
                 session.authorized_keys.clone(),
             ),
         ];
-        let ran = self
-            .runtime
+        self.runtime
             .exec_piped(self.container_id, &cmd, self.user(), None, &env, client)
-            .await;
-        if let Err(DevError::HostOutputClosed(_)) = &ran {
-            // The ssh client went away. The runtime leaves sshd running, so
-            // hang it up here, which lets the session's trap clear its dir.
-            self.release().await;
-        }
-        Ok(ran?)
+            .await
     }
 
     /// Hangs up sshd sooner than the closed stdin would. A failure is only
@@ -292,9 +285,25 @@ impl Connection<'_> {
             self.container_id,
             self.user(),
             self.session.host.pid,
+            &mut std::io::stderr(),
         )
         .await;
     }
+}
+
+/// Ends the connection once the session exec is over, so the release it may
+/// need runs outside the race against signals: OpenSSH sends SIGHUP right
+/// after closing the pipe, and that must not cut the release short.
+async fn finish(
+    connection: &Connection<'_>,
+    ran: Result<i32, DevError>,
+) -> anyhow::Result<ProxyOutcome> {
+    if let Err(DevError::HostOutputClosed(_)) = &ran {
+        // The ssh client went away. The runtime leaves sshd running, so
+        // hang it up here, which lets the session's trap clear its dir.
+        connection.release().await;
+    }
+    Ok(ProxyOutcome::Finished(ran?))
 }
 
 /// Relays the session exec until it ends or a signal arrives.
@@ -304,7 +313,7 @@ async fn serve(
     signals: &mut impl SignalSource,
 ) -> anyhow::Result<ProxyOutcome> {
     let signal = tokio::select! {
-        ran = connection.run_session(client) => return Ok(ProxyOutcome::Finished(ran?)),
+        ran = connection.run_session(client) => return finish(connection, ran).await,
         signal = signals.next() => signal,
     };
     // A second signal means the user is done waiting, and the release is
@@ -355,6 +364,8 @@ mod tests {
     enum ReleaseReply {
         /// Every exec prints this.
         Prints(String),
+        /// Every exec prints this after the delay.
+        PrintsAfter(Duration, String),
         /// Never answers.
         Hangs,
     }
@@ -506,6 +517,10 @@ mod tests {
             Box::pin(async move {
                 let stdout = match reply {
                     ReleaseReply::Prints(stdout) => stdout,
+                    ReleaseReply::PrintsAfter(delay, stdout) => {
+                        tokio::time::sleep(delay).await;
+                        stdout
+                    }
                     ReleaseReply::Hangs => std::future::pending().await,
                 };
                 Ok(ExecResult {
@@ -694,7 +709,7 @@ mod tests {
             stdin: Some(Box::new(std::io::Cursor::new(stdin.to_vec()))),
             stdout,
             stderr,
-            kill_on_output_failure: false,
+            unrecorded: None,
         };
         let seen = Client {
             stdout: stdout_seen,
@@ -1120,6 +1135,31 @@ mod tests {
         assert_eq!(runtime.calls(), ["exec_piped", "exec", "exec"]);
         let kill = &runtime.execs()[1].0;
         assert!(kill.iter().any(|word| word == "s:720:720"), "{kill:?}");
+    }
+
+    /// OpenSSH sends SIGHUP right after it closes the pipe; the release must
+    /// outlast it.
+    #[tokio::test(start_paused = true)]
+    async fn a_hangup_during_the_release_after_the_client_went_away_does_not_cut_it_short() {
+        const STEP: Duration = Duration::from_secs(1);
+        let fx = fixture();
+        let mut runtime = running_with_env(&fx);
+        runtime.client_gone = true;
+        runtime.release =
+            ReleaseReply::PrintsAfter(STEP, format!("720 720 {HOST_PID} start ssh ?\n"));
+
+        let ended = run_signalled(&fx, &runtime, &[(SIGNAL_AT, libc::SIGHUP)]).await;
+
+        let error = ended.outcome.expect_err("the closed output is reported");
+        assert!(
+            matches!(
+                error.downcast_ref::<DevError>(),
+                Some(DevError::HostOutputClosed(_))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(runtime.calls(), ["exec_piped", "exec", "exec"]);
+        assert_eq!(ended.elapsed, STEP * 2);
     }
 
     /// That release gives up on a daemon that stopped answering.

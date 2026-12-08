@@ -8,6 +8,7 @@ pub mod host_access;
 pub mod paste_bridge;
 pub mod piped;
 pub mod podman;
+pub mod stop;
 pub mod terminal_input;
 pub mod terminal_relay;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub(crate) mod test_peer;
 
 pub use host_access::HostAccess;
 pub use piped::PipedStdio;
+pub use stop::UnrecordedRun;
 
 use crate::error::DevError;
 use std::collections::{HashMap, HashSet};
@@ -387,6 +389,8 @@ pub trait ContainerRuntime: Send + Sync {
     /// [`Self::exec_interactive`] with keystrokes forwarded untouched: no
     /// Shift+Enter rewrite and no paste bridge.
     ///
+    /// `unrecorded` has the same meaning as [`PipedStdio::unrecorded`].
+    ///
     /// The default declines, so a runtime without a raw path stays honest.
     fn exec_interactive_raw(
         &self,
@@ -395,12 +399,13 @@ pub trait ContainerRuntime: Send + Sync {
         _user: Option<&str>,
         _workdir: Option<&str>,
         _env: &[(String, SecretValue)],
+        _unrecorded: Option<UnrecordedRun>,
     ) -> BoxFut<'_, i32> {
         let name = self.runtime_name();
         Box::pin(async move {
-            Err(DevError::Runtime(format!(
+            Err(DevError::not_started(DevError::Runtime(format!(
                 "a raw terminal exec is not supported by the {name} runtime"
-            )))
+            ))))
         })
     }
 
@@ -464,9 +469,9 @@ pub trait ContainerRuntime: Send + Sync {
     ) -> BoxFut<'_, i32> {
         let name = self.runtime_name();
         Box::pin(async move {
-            Err(DevError::Runtime(format!(
+            Err(DevError::not_started(DevError::Runtime(format!(
                 "piped exec is not supported by the {name} runtime"
-            )))
+            ))))
         })
     }
 

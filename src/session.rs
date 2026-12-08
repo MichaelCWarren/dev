@@ -423,10 +423,11 @@ pub async fn release_own_sessions_bounded<R: ContainerRuntime + ?Sized>(
     container_id: &str,
     user: Option<&str>,
     host_pid: u32,
+    warnings: &mut (dyn std::io::Write + Send),
 ) {
     let release = try_release_own_sessions(runtime, container_id, user, host_pid);
     if let Some(warning) = release_warning(release).await {
-        eprintln!("{warning}");
+        let _ = writeln!(warnings, "{warning}");
     }
 }
 

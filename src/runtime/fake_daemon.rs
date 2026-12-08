@@ -79,6 +79,10 @@ pub(crate) struct ExecScript {
     pub exit_code: i32,
     /// Answer to `GET /containers/<id>/json`.
     pub container_body: String,
+    /// Refuse the exec create with this message.
+    pub refuse_create: Option<&'static str>,
+    /// Refuse the exec start with this message.
+    pub refuse_start: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -161,9 +165,17 @@ async fn serve_connection(
                     .unwrap()
                     .create_bodies
                     .push(request_json_body(&request));
+                if let Some(message) = script.refuse_create {
+                    respond_with_message(&mut stream, "409 Conflict", message).await;
+                    return;
+                }
                 respond(&mut stream, "201 Created", r#"{"Id":"e1"}"#).await;
             }
             ("POST", "/exec/e1/start") => {
+                if let Some(message) = script.refuse_start {
+                    respond_with_message(&mut stream, "500 Internal Server Error", message).await;
+                    return;
+                }
                 run_script(stream, &script, &state).await;
                 return;
             }
@@ -182,6 +194,11 @@ async fn respond(stream: &mut UnixStream, status: &str, body: &str) {
         body.len()
     );
     stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+async fn respond_with_message(stream: &mut UnixStream, status: &str, message: &str) {
+    let body = serde_json::json!({ "message": message }).to_string();
+    respond(stream, status, &body).await;
 }
 
 async fn answer_exec_inspect(
@@ -299,7 +316,7 @@ where
         stdin,
         stdout,
         stderr,
-        kill_on_output_failure: false,
+        unrecorded: None,
     };
     let result = tokio::time::timeout(budget, exec(stdio))
         .await

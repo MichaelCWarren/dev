@@ -15,7 +15,7 @@ use crate::runtime::terminal_relay::{
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ExecResult, ImageInfo,
-    ImageMetadata, PipedStdio, terminal_size,
+    ImageMetadata, PipedStdio, UnrecordedRun, terminal_size,
 };
 
 /// Podman runtime backed by the same bollard client, connecting to the Podman socket.
@@ -134,14 +134,14 @@ impl PodmanRuntime {
         let names: Vec<String> = env.iter().map(|(key, _)| key.clone()).collect();
         let args = podman_exec_args(id, cmd, user, workdir, &names);
 
-        let mut pty = Pty::open()?;
+        let mut pty = Pty::open().map_err(DevError::not_started)?;
         if let Some((cols, rows)) = terminal_size() {
-            pty.resize(cols, rows)?;
+            pty.resize(cols, rows).map_err(DevError::not_started)?;
         }
 
         // Raw mode goes on before the spawn so no keystroke reaches the child
         // cooked; it is a local here so it restores on every exit path.
-        let _raw_guard = RawModeGuard::enter()?;
+        let _raw_guard = RawModeGuard::enter().map_err(DevError::not_started)?;
 
         let slave = pty
             .take_slave()
@@ -149,8 +149,11 @@ impl PodmanRuntime {
         // The `-e NAME` flags read their values out of the podman client's own
         // environment, not out of argv: `spawn_on_slave` puts them there via
         // `Command::envs`.
-        let child = spawn_on_slave("podman", &args, env.to_vec(), &slave)
-            .map_err(|e| DevError::Runtime(format!("Failed to exec into container: {e}")))?;
+        let child = spawn_on_slave("podman", &args, env.to_vec(), &slave).map_err(|e| {
+            DevError::not_started(DevError::Runtime(format!(
+                "Failed to exec into container: {e}"
+            )))
+        })?;
         drop(slave);
 
         let peer = PodmanSessionPeer {
@@ -383,6 +386,7 @@ impl ContainerRuntime for PodmanRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
+        _unrecorded: Option<UnrecordedRun>,
     ) -> BoxFut<'_, i32> {
         self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Raw)
     }

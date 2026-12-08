@@ -3,6 +3,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::error::DevError;
+use crate::runtime::stop::UnrecordedRun;
 
 /// The caller's own byte streams for a non-TTY exec: what feeds the process's
 /// stdin, and where its stdout and stderr go.
@@ -12,13 +13,10 @@ pub struct PipedStdio {
     pub stdin: Option<Box<dyn AsyncRead + Send + Unpin>>,
     pub stdout: Box<dyn AsyncWrite + Send + Unpin>,
     pub stderr: Box<dyn AsyncWrite + Send + Unpin>,
-    /// Kill the process once its stdout can no longer be relayed, rather than
-    /// leave it running. Only for a caller that recorded no session: a
-    /// recorded one hangs its session up itself, so the session's traps run,
-    /// which a kill would skip. Only Apple honours it; Docker and Podman leave
-    /// the exec running either way.
-    #[cfg_attr(not(feature = "apple"), allow(dead_code))]
-    pub kill_on_output_failure: bool,
+    /// `Some` only for a run that recorded no session. How a runtime uses it
+    /// is in [`crate::runtime::stop`].
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple")), allow(dead_code))]
+    pub unrecorded: Option<UnrecordedRun>,
 }
 
 impl PipedStdio {
@@ -28,7 +26,7 @@ impl PipedStdio {
             stdin: Some(Box::new(tokio::io::stdin())),
             stdout: Box::new(tokio::io::stdout()),
             stderr: Box::new(tokio::io::stderr()),
-            kill_on_output_failure: false,
+            unrecorded: None,
         }
     }
 }
