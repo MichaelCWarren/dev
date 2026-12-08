@@ -556,7 +556,7 @@ impl Runner for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::fs::{plant, write_script};
+    use crate::util::fs::{plant, plant_script};
     use std::ffi::OsStr;
     use std::os::unix::net::UnixListener;
 
@@ -787,13 +787,8 @@ mod tests {
     /// A `#!/bin/sh` fixture that appends its whole argv to `log` as one
     /// line and exits `code`, so a test can read back what was spawned.
     fn plant_recorder(dir: &Path, log: &Path, code: i32) -> PathBuf {
-        let path = dir.join("recording-cmux");
-        let body = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit {code}\n",
-            log.display()
-        );
-        write_script(&path, &body, 0o755);
-        path
+        let body = format!("printf '%s\\n' \"$*\" >> {}\nexit {code}", log.display());
+        plant_script(dir, "recording-cmux", &body)
     }
 
     fn spawned_lines(log: &Path) -> Vec<String> {

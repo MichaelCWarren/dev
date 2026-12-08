@@ -10844,10 +10844,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let passwd = tmp.path().join("passwd");
         fs::write(&passwd, PASSWD).unwrap();
-        crate::util::fs::write_script(
-            &tmp.path().join("getent"),
-            "#!/bin/sh\n[ \"$1 $2\" = 'passwd 1000' ] && echo 'ldapuser:*:1000:1000::/home/l:/bin/sh'\n",
-            0o755,
+        crate::util::fs::plant_script(
+            tmp.path(),
+            "getent",
+            "[ \"$1 $2\" = 'passwd 1000' ] && echo 'ldapuser:*:1000:1000::/home/l:/bin/sh'",
         );
 
         let found = run_login_lookup(tmp.path(), &passwd, "1000");

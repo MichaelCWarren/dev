@@ -767,7 +767,7 @@ impl SecretProvider for FakeProvider {
 mod tests {
     use super::super::fallback::FakeFallbackStore;
     use super::*;
-    use crate::util::fs::{plant, write_script};
+    use crate::util::fs::{plant, plant_script};
     use std::ffi::OsString;
     use tempfile::TempDir;
 
@@ -797,13 +797,6 @@ mod tests {
         let mut registry = empty_registry();
         registry.register(Box::new(provider));
         registry
-    }
-
-    /// An executable `/bin/sh` fixture, for the tests that reach the plugin arm.
-    fn plant_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        write_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
-        path
     }
 
     #[test]

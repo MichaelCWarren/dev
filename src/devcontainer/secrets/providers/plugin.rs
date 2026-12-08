@@ -434,7 +434,7 @@ fn waiting_notice(provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::fs::{plant, write_script};
+    use crate::util::fs::{plant, plant_script};
     use serde_json::json;
     use std::path::Path;
     use tempfile::TempDir;
@@ -466,8 +466,7 @@ mod tests {
 
     /// A `/bin/sh` fixture in `dir`, run with `workspace` as its cwd.
     fn plugin_in(dir: &Path, workspace: &Path, body: &str) -> PluginProvider {
-        let path = dir.join("dev-secret-vault");
-        write_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
+        let path = plant_script(dir, "dev-secret-vault", body);
         PluginProvider::new(binary(path), workspace)
     }
 

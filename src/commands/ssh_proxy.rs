@@ -1277,7 +1277,7 @@ mod session_script_tests {
 
     /// Starts every fake sshd: it notes its pid beside the session dir,
     /// which it finds from the `-f <dir>/sshd_config` it is handed as `$4`.
-    const FAKE_SSHD_PRELUDE: &str = "#!/bin/sh\nd=${4%/*}\necho $$ > \"$d.pid\"\n";
+    const FAKE_SSHD_PRELUDE: &str = "d=${4%/*}\necho $$ > \"$d.pid\"\n";
 
     struct Stage {
         tmp: TempDir,
@@ -1302,9 +1302,8 @@ mod session_script_tests {
         }
 
         fn fake_sshd(&self, body: &str) -> PathBuf {
-            let path = self.tmp.path().join("fake-sshd");
-            crate::util::fs::write_script(&path, &format!("{FAKE_SSHD_PRELUDE}{body}\n"), 0o755);
-            path
+            let script = format!("{FAKE_SSHD_PRELUDE}{body}");
+            crate::util::fs::plant_script(self.tmp.path(), "fake-sshd", &script)
         }
 
         fn spawn(&mut self, shell: &str, sshd: &Path) {

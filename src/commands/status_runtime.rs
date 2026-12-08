@@ -2573,11 +2573,8 @@ mod tests {
     /// A stand-in for the host's `ssh` that notes its pid and arguments
     /// beside itself, then runs `body`.
     fn stub_ssh(dir: &Path, body: &str) -> SystemSsh {
-        let program = dir.join("ssh");
-        let script = format!(
-            "#!/bin/sh\necho $$ > \"$0.pid\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n{body}\n"
-        );
-        crate::util::fs::write_script(&program, &script, 0o755);
+        let script = format!("echo $$ > \"$0.pid\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n{body}");
+        let program = crate::util::fs::plant_script(dir, "ssh", &script);
         SystemSsh { program }
     }
 

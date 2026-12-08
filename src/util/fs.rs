@@ -77,9 +77,10 @@ pub(crate) fn lock_file(path: &Path, wait: LockWait) -> anyhow::Result<Option<st
 /// Writes a test fixture that may be exec'd, from a short-lived `sh` rather
 /// than from the test process. A write descriptor open here is copied into any
 /// child a parallel test forks, and until that child execs, Linux refuses to
-/// exec the file (ETXTBSY).
+/// exec the file (ETXTBSY). Every exec'd fixture goes through [`plant`] or
+/// [`plant_script`] for that reason.
 #[cfg(test)]
-pub(crate) fn write_script(path: &Path, contents: &str, mode: u32) {
+fn write_fixture(path: &Path, contents: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     let mut writer = Command::new("sh")
@@ -89,13 +90,13 @@ pub(crate) fn write_script(path: &Path, contents: &str, mode: u32) {
         .spawn()
         .expect("spawning sh to write a fixture");
     let mut stdin = writer.stdin.take().expect("piped stdin");
-    stdin.write_all(contents.as_bytes()).unwrap();
+    // An `sh` that could not open the file exits early and breaks the pipe;
+    // its exit status is the better report, so it is checked first.
+    let written = stdin.write_all(contents.as_bytes());
     drop(stdin);
-    assert!(
-        writer.wait().unwrap().success(),
-        "writing {}",
-        path.display()
-    );
+    let status = writer.wait().unwrap();
+    assert!(status.success(), "writing {}: sh {status}", path.display());
+    written.unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
@@ -104,6 +105,14 @@ pub(crate) fn write_script(path: &Path, contents: &str, mode: u32) {
 #[cfg(test)]
 pub(crate) fn plant(dir: &Path, name: &str, mode: u32) -> std::path::PathBuf {
     let path = dir.join(name);
-    write_script(&path, "#!/bin/sh\n", mode);
+    write_fixture(&path, "#!/bin/sh\n", mode);
+    path
+}
+
+/// An executable `#!/bin/sh` script at `dir/name` that runs `body`.
+#[cfg(test)]
+pub(crate) fn plant_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    write_fixture(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
     path
 }
