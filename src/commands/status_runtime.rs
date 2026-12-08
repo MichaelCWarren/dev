@@ -16,6 +16,10 @@ use crate::commands::exec::{ExitSignals, SignalSource};
 use crate::commands::up;
 use crate::devcontainer::DevcontainerConfig;
 use crate::devcontainer::secrets::SecretValue;
+use crate::devcontainer::secrets::fallback_state::{
+    FallbackRecord, RecordedTime, read_fallback_state_in,
+};
+use crate::devcontainer::secrets::fallback_use::format_local_time;
 use crate::error::DevError;
 use crate::runtime::docker::DockerFlavor;
 use crate::runtime::{
@@ -45,6 +49,7 @@ const SSH_AGENT: &str = "ssh agent";
 const DIND: &str = "dind";
 const CMUX_RELAY: &str = "cmux relay";
 const SSH_SERVER: &str = "ssh server";
+const SECRETS: &str = "secrets";
 
 const NO_HOST_ALIAS_NOTE: &str = "This flavor has no host alias, so every integration that calls back to the host is off: the cmux agent relay and the SSH agent relay alike.";
 
@@ -58,6 +63,7 @@ pub(crate) struct RuntimeReport {
     daemon_version: Option<String>,
     access: HostAccess,
     checks: Option<Vec<CheckRow>>,
+    secret_fallback: Option<Vec<FallbackRecord>>,
     mount_warning: Option<String>,
 }
 
@@ -81,7 +87,9 @@ impl RuntimeReport {
                 sections.extend(
                     checks
                         .iter()
-                        .filter(|check| check.status == CheckStatus::Failed)
+                        .filter(|check| {
+                            matches!(check.status, CheckStatus::Failed | CheckStatus::Warning)
+                        })
                         .filter_map(|check| check.remediation.clone()),
                 );
             }
@@ -103,6 +111,7 @@ impl RuntimeReport {
                 .checks
                 .as_ref()
                 .map(|checks| checks.iter().map(CheckRow::to_json).collect::<Vec<_>>()),
+            "secretFallback": self.secret_fallback,
             "mountWarning": self.mount_warning,
         })
     }
@@ -126,6 +135,7 @@ pub(crate) async fn build_report(
 
     let mount_warning = config.and_then(|config| mount_scope_warning(config, workspace, access));
 
+    let mut secret_fallback = None;
     let checks = match containers
         .iter()
         .find(|c| c.state == ContainerState::Running)
@@ -151,6 +161,10 @@ pub(crate) async fn build_report(
             )
             .await?;
             access = refined;
+            let records = read_fallback_state_in(home, &hash);
+            let mut rows = rows;
+            rows.insert(0, secrets_row(&records));
+            secret_fallback = records.ok();
             Some(rows)
         }
         None => None,
@@ -161,6 +175,7 @@ pub(crate) async fn build_report(
         daemon_version,
         access,
         checks,
+        secret_fallback,
         mount_warning,
     })
 }
@@ -356,6 +371,7 @@ enum CheckStatus {
     Ok,
     Failed,
     Skipped,
+    Warning,
 }
 
 impl CheckStatus {
@@ -364,11 +380,13 @@ impl CheckStatus {
             Self::Ok => "ok",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::Warning => "warning",
         }
     }
 }
 
-/// One live check's outcome. `remediation` is `Some` only for a `Failed` row;
+/// One live check's outcome. `remediation` is `Some` only for a `Failed` or
+/// `Warning` row;
 /// `render` prints it after the check table, never inline in the row.
 struct CheckRow {
     name: &'static str,
@@ -403,6 +421,73 @@ fn skip_row(name: &'static str, detail: impl Into<String>) -> CheckRow {
         detail: detail.into(),
         remediation: None,
     }
+}
+
+fn warning_row(name: &'static str, detail: impl Into<String>, remediation: String) -> CheckRow {
+    CheckRow {
+        name,
+        status: CheckStatus::Warning,
+        detail: detail.into(),
+        remediation: Some(remediation),
+    }
+}
+
+/// The host-side fact of which secrets the last `dev up` took from the
+/// fallback. Not a probe, so it stays out of `run_live_checks`.
+fn secrets_row(records: &Result<Vec<FallbackRecord>, String>) -> CheckRow {
+    match records {
+        Ok(records) if records.is_empty() => {
+            ok_row(SECRETS, "none came from the fallback at the last dev up")
+        }
+        Ok(records) => warning_row(
+            SECRETS,
+            fallback_detail(records),
+            fallback_remediation(records),
+        ),
+        Err(message) => skip_row(
+            SECRETS,
+            format!("could not read the fallback record: {message}"),
+        ),
+    }
+}
+
+fn fallback_detail(records: &[FallbackRecord]) -> String {
+    records
+        .iter()
+        .map(|record| {
+            format!(
+                "{} ({}, saved {})",
+                record.key,
+                record.provider,
+                format_local_time(record.saved_at)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fallback_remediation(records: &[FallbackRecord]) -> String {
+    let keys_at = |time| {
+        records
+            .iter()
+            .filter(|record| record.resolve == time)
+            .map(|record| record.key.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (up, create) = (keys_at(RecordedTime::Up), keys_at(RecordedTime::Create));
+    let mut sentences = Vec::new();
+    if !up.is_empty() {
+        sentences.push(format!(
+            "Unlock 1Password and run `dev up` to refresh {up}."
+        ));
+    }
+    if !create.is_empty() {
+        sentences.push(format!(
+            "{create} are in the container's environment, so refreshing them needs `dev up --rebuild`."
+        ));
+    }
+    sentences.join(" ")
 }
 
 fn failed_row(name: &'static str, detail: impl Into<String>, remediation: String) -> CheckRow {
@@ -783,6 +868,9 @@ async fn check_ssh_agent(
         SshVerdict::Row(CheckStatus::Skipped, detail) => skip_row(SSH_AGENT, detail),
         SshVerdict::Row(CheckStatus::Failed, detail) => {
             failed_row(SSH_AGENT, detail, remediation_ssh_agent())
+        }
+        SshVerdict::Row(CheckStatus::Warning, detail) => {
+            warning_row(SSH_AGENT, detail, remediation_ssh_agent())
         }
         SshVerdict::NeedsLivenessProbe => {
             check_ssh_liveness(runtime, container_id, user, &facts).await
@@ -2062,6 +2150,7 @@ mod tests {
             daemon_version: None,
             access,
             checks: Some(vec![host_alias_row, relay_row]),
+            secret_fallback: None,
             mount_warning: None,
         };
         let rendered = report.render();
@@ -2740,6 +2829,7 @@ mod tests {
             daemon_version: None,
             access: HostAccess::unknown(),
             checks: None,
+            secret_fallback: None,
             mount_warning: None,
         };
 
@@ -2756,6 +2846,7 @@ mod tests {
             daemon_version: Some("27.4.0".to_string()),
             access: desktop_access(),
             checks: None,
+            secret_fallback: None,
             mount_warning: None,
         };
 
@@ -2808,6 +2899,7 @@ mod tests {
                     remediation_ssh_agent(),
                 ),
             ]),
+            secret_fallback: None,
             mount_warning: Some("Colima only shares your home directory with the VM".to_string()),
         };
 
@@ -2820,5 +2912,188 @@ mod tests {
         assert_eq!(checks[1]["status"], "failed");
         assert_eq!(checks[1]["detail"], "could not contact the agent");
         assert!(value["mountWarning"].as_str().unwrap().contains("Colima"));
+    }
+
+    fn fallback_record(key: &str, resolve: RecordedTime, saved_at: u64) -> FallbackRecord {
+        FallbackRecord {
+            key: key.to_string(),
+            provider: "op".to_string(),
+            saved_at,
+            resolve,
+        }
+    }
+
+    fn two_fallback_records() -> Vec<FallbackRecord> {
+        vec![
+            fallback_record("UP_TOKEN", RecordedTime::Up, 1_782_000_000),
+            fallback_record("CREATE_TOKEN", RecordedTime::Create, 1_782_100_000),
+        ]
+    }
+
+    fn write_state(home: &DevHome, workspace: &Path, body: &str) -> PathBuf {
+        let path = home.secret_fallback_state_file(&workspace_hash(workspace));
+        write_private_file(&path, body.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_secrets_row_is_ok_with_no_fallback_record() {
+        let row = secrets_row(&Ok(vec![]));
+
+        assert_eq!(row.name, SECRETS);
+        assert_eq!(row.status, CheckStatus::Ok);
+        assert!(row.remediation.is_none());
+    }
+
+    #[test]
+    fn the_secrets_row_names_each_fallback_key_with_its_provider_and_save_time() {
+        let row = secrets_row(&Ok(two_fallback_records()));
+
+        assert_eq!(row.status, CheckStatus::Warning);
+        for part in ["UP_TOKEN", "CREATE_TOKEN", "op"] {
+            assert!(row.detail.contains(part), "{}", row.detail);
+        }
+        for saved_at in [1_782_000_000, 1_782_100_000] {
+            assert!(row.detail.contains(&format_local_time(saved_at)));
+        }
+        let remediation = row.remediation.unwrap();
+        assert!(remediation.contains("Unlock 1Password"), "{remediation}");
+        assert!(
+            remediation.contains("`dev up` to refresh UP_TOKEN"),
+            "{remediation}"
+        );
+        assert!(
+            remediation.contains("CREATE_TOKEN are in the container's environment"),
+            "{remediation}"
+        );
+        assert!(remediation.contains("`dev up --rebuild`"), "{remediation}");
+    }
+
+    #[test]
+    fn the_secrets_row_advises_a_rebuild_only_for_create_keys() {
+        let up_only = vec![fallback_record("UP_TOKEN", RecordedTime::Up, 1)];
+
+        let remediation = secrets_row(&Ok(up_only)).remediation.unwrap();
+
+        assert!(!remediation.contains("--rebuild"), "{remediation}");
+    }
+
+    #[test]
+    fn a_warning_rows_remediation_is_printed_after_the_table() {
+        let report = RuntimeReport {
+            socket_path: None,
+            daemon_version: None,
+            access: desktop_access(),
+            checks: Some(vec![secrets_row(&Ok(two_fallback_records()))]),
+            secret_fallback: None,
+            mount_warning: None,
+        };
+
+        let rendered = report.render();
+
+        let table_at = rendered.find("UP_TOKEN (op, saved").expect("table row");
+        let advice_at = rendered.find("Unlock 1Password").expect("remediation");
+        assert!(advice_at > table_at, "{rendered}");
+    }
+
+    #[test]
+    fn the_json_carries_the_fallback_keys_and_a_warning_status() {
+        let mut report = RuntimeReport {
+            socket_path: None,
+            daemon_version: None,
+            access: desktop_access(),
+            checks: Some(vec![secrets_row(&Ok(two_fallback_records()))]),
+            secret_fallback: Some(two_fallback_records()),
+            mount_warning: None,
+        };
+
+        let value = report.to_json();
+
+        assert_eq!(value["checks"][0]["status"], "warning");
+        assert_eq!(
+            value["secretFallback"][0].to_string(),
+            r#"{"key":"UP_TOKEN","provider":"op","savedAt":1782000000,"resolve":"up"}"#
+        );
+        report.secret_fallback = None;
+        assert!(report.to_json()["secretFallback"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_running_container_reports_secrets_first_and_ssh_server_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DevHome::at(tmp.path());
+        write_state(
+            &home,
+            tmp.path(),
+            r#"{"keys":[{"key":"UP_TOKEN","provider":"op","savedAt":1782000000,"resolve":"up"}]}"#,
+        );
+        let runtime = CheckFakeRuntime::new(generic_dispatch);
+        let host_ssh = FakeHostSsh::new(host_exit(0, ""));
+
+        let report = build_report(
+            tmp.path(),
+            &runtime,
+            &[running_container("ubuntu:24.04")],
+            Some(&config_naming_no_remote_user()),
+            &home,
+            &host_ssh,
+            never_interrupted(),
+        )
+        .await
+        .unwrap();
+
+        let checks = report.checks.as_ref().expect("live checks ran");
+        let names: Vec<_> = checks.iter().map(|row| row.name).collect();
+        assert_eq!(
+            names,
+            [SECRETS, HOST_ALIAS, SSH_AGENT, DIND, CMUX_RELAY, SSH_SERVER]
+        );
+        assert_eq!(checks[0].status, CheckStatus::Warning);
+        assert_eq!(checks[5].status, CheckStatus::Skipped);
+        assert_eq!(report.secret_fallback.unwrap()[0].key, "UP_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn no_running_container_reads_no_fallback_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DevHome::at(tmp.path());
+        write_state(
+            &home,
+            tmp.path(),
+            r#"{"keys":[{"key":"UP_TOKEN","provider":"op","savedAt":1,"resolve":"up"}]}"#,
+        );
+        let runtime = CheckFakeRuntime::new(generic_dispatch);
+        let host_ssh = FakeHostSsh::new(host_exit(0, ""));
+
+        let report = build_report(
+            tmp.path(),
+            &runtime,
+            &[],
+            Some(&config_naming_no_remote_user()),
+            &home,
+            &host_ssh,
+            never_interrupted(),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.checks.is_none());
+        assert!(report.secret_fallback.is_none());
+    }
+
+    #[test]
+    fn an_unreadable_fallback_record_is_skipped_naming_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DevHome::at(tmp.path());
+        let path = write_state(&home, tmp.path(), "{not json");
+
+        let row = secrets_row(&read_fallback_state_in(&home, &workspace_hash(tmp.path())));
+
+        assert_eq!(row.status, CheckStatus::Skipped);
+        assert!(
+            row.detail.contains(&path.display().to_string()),
+            "{}",
+            row.detail
+        );
     }
 }

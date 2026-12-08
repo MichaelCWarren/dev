@@ -14,10 +14,13 @@
 //! a provider name before joining it to a directory even though the reference
 //! parser already restricted the charset.
 //!
-//! Nothing caches. The same refs are resolved again at exec time, and a stale
-//! value is worse than a second prompt.
+//! Providers never cache. The registry alone saves `op` values after a good
+//! resolve and serves them only when `op` fails the whole batch, so a stale
+//! value is never preferred over a live answer.
 
 use super::SecretValue;
+use super::fallback::{FallbackKey, FallbackStore, Loaded, SavedSecret, fallback_key};
+use super::fallback_use::{FallbackReport, FallbackUse, Resolution};
 use super::reference::SecretRef;
 use crate::devcontainer::secrets::providers::plugin::PluginProvider;
 use crate::devcontainer::secrets::providers::{
@@ -32,6 +35,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Reason attached to a key the provider answered nothing about at all.
 const NO_VALUE_RETURNED: &str = "the provider returned no value for this key";
@@ -53,12 +57,18 @@ pub trait SecretProvider: Send + Sync {
     ///
     /// `Err` means the whole batch failed and no key in it could have resolved;
     /// a single key that failed while the rest succeeded belongs in
-    /// [`ResolvedBatch::push_failure`]. Implementations must not cache and must
+    /// [`ResolvedBatch::push_failure`]. Implementations must not cache (the registry owns the fallback) and must
     /// not read [`SecretRef::optional`].
     ///
     /// The shared `'a` on `&self` and `refs` lets a provider borrow the slice it
     /// was handed instead of cloning it into the future.
     fn resolve<'a>(&'a self, refs: &'a [SecretRef]) -> BoxFut<'a, ResolvedBatch>;
+
+    /// Whether the registry saves this provider's values and serves them when
+    /// the provider fails a whole batch.
+    fn supports_fallback(&self) -> bool {
+        false
+    }
 }
 
 /// One key a provider could not resolve while the rest of the batch succeeded.
@@ -190,6 +200,7 @@ pub struct ProviderRegistry {
     providers: BTreeMap<String, Box<dyn SecretProvider>>,
     workspace: PathBuf,
     plugin_path: PluginPath,
+    fallback: Option<Box<dyn FallbackStore>>,
 }
 
 #[allow(dead_code)]
@@ -197,19 +208,23 @@ impl ProviderRegistry {
     /// The registry production uses: built-ins registered, plugins found on the
     /// process `PATH`. Empty of built-ins until Group 4 and Group 5 register
     /// `env`, `file`, `op`, `keychain` and `exec` here.
-    pub fn with_builtins(workspace: &Path) -> Self {
-        ProviderRegistry::with_builtins_in(workspace, PluginPath::from_env())
+    pub fn with_builtins(workspace: &Path, op_timeout: Duration) -> Self {
+        ProviderRegistry::builtins(workspace, PluginPath::from_env(), op_timeout)
     }
 
     /// [`Self::with_builtins`] with an explicit plugin search path, so tests
     /// point the fallback at a `TempDir`.
     pub fn with_builtins_in(workspace: &Path, plugin_path: PluginPath) -> Self {
+        ProviderRegistry::builtins(workspace, plugin_path, super::DEFAULT_OP_TIMEOUT)
+    }
+
+    fn builtins(workspace: &Path, plugin_path: PluginPath, op_timeout: Duration) -> Self {
         let mut registry = ProviderRegistry::empty(workspace, plugin_path);
         registry.register(Box::new(EnvProvider));
         registry.register(Box::new(ExecProvider::new(workspace)));
         registry.register(Box::new(FileProvider::new(workspace)));
         registry.register(Box::new(KeychainProvider));
-        registry.register(Box::new(OpProvider::new()));
+        registry.register(Box::new(OpProvider::new(op_timeout)));
         registry
     }
 
@@ -219,7 +234,15 @@ impl ProviderRegistry {
             providers: BTreeMap::new(),
             workspace: workspace.to_path_buf(),
             plugin_path,
+            fallback: None,
         }
+    }
+
+    /// Attach the fallback store. `secrets.fallback: false` is applied by not
+    /// calling this.
+    pub(crate) fn with_fallback(mut self, store: Box<dyn FallbackStore>) -> Self {
+        self.fallback = Some(store);
+        self
     }
 
     /// Store a provider under its own `name()`. Re-registering a name replaces it.
@@ -259,35 +282,62 @@ impl ProviderRegistry {
     /// `secrets.json` loading rejects duplicate keys, so nothing here
     /// deduplicates; two refs sharing a key both resolve and the caller's map
     /// insert decides.
-    pub async fn resolve_all(
-        &self,
-        refs: &[SecretRef],
-    ) -> Result<Vec<(String, SecretValue)>, DevError> {
+    pub async fn resolve_all(&self, refs: &[SecretRef]) -> Result<Resolution, DevError> {
         let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
+        let mut report = FallbackReport::default();
         for (provider, group) in group_by_provider(refs) {
             // The lookup sits outside the whole-batch failure path on purpose: a
             // provider name nothing answers to is a config error that fails the
             // command, and `optional` cannot excuse it. That keeps resolution in
             // step with early validation, which reports the same error.
             let first_key = group.first().map(SecretRef::key).unwrap_or_default();
-            let batch = match self.lookup(first_key, &provider)? {
-                ProviderLookup::BuiltIn(built_in) => built_in.resolve(&group).await,
+            let (batch, supports_fallback) = match self.lookup(first_key, &provider)? {
+                ProviderLookup::BuiltIn(built_in) => {
+                    (built_in.resolve(&group).await, built_in.supports_fallback())
+                }
                 ProviderLookup::Plugin(binary) => {
                     let plugin = PluginProvider::new(binary, self.workspace());
-                    plugin.resolve(&group).await
+                    (plugin.resolve(&group).await, plugin.supports_fallback())
                 }
             };
-            let batch = batch.unwrap_or_else(|err| batch_failure(&group, whole_batch_reason(err)));
+            let cached = self.cacheable(&group, supports_fallback);
+            let batch = match batch {
+                Ok(batch) => {
+                    save_resolved(cached, &batch, &mut report).await;
+                    batch
+                }
+                Err(err) => fall_back(&group, cached, whole_batch_reason(err), &mut report).await,
+            };
             resolved.extend(reconcile(&group, batch)?);
         }
-        Ok(refs
+        let values = refs
             .iter()
             .filter_map(|r| {
                 resolved
                     .get(r.key())
                     .map(|value| (r.key().to_string(), value.clone()))
             })
-            .collect())
+            .collect();
+        Ok(Resolution { values, report })
+    }
+
+    /// The store and the refs of `group` it covers, or `None` when it covers
+    /// none, so a group with nothing cacheable never calls the store.
+    fn cacheable<'a>(
+        &'a self,
+        group: &'a [SecretRef],
+        supports_fallback: bool,
+    ) -> Option<Cached<'a>> {
+        if !supports_fallback {
+            return None;
+        }
+        let store = self.fallback.as_deref()?;
+        let entries: Vec<(&SecretRef, FallbackKey)> = group
+            .iter()
+            .filter(|r| r.cache())
+            .map(|r| (r, fallback_key(r)))
+            .collect();
+        (!entries.is_empty()).then_some(Cached { store, entries })
     }
 
     /// The plugin executable for a provider name, or `None` when the name is not
@@ -300,6 +350,121 @@ impl ProviderRegistry {
         }
         self.plugin_path.find(&format!("dev-secret-{provider}"))
     }
+}
+
+/// The fallback store and the refs of one group it covers, each with the key
+/// its item is stored under.
+struct Cached<'a> {
+    store: &'a dyn FallbackStore,
+    entries: Vec<(&'a SecretRef, FallbackKey)>,
+}
+
+impl Cached<'_> {
+    fn saved<'l>(&self, secret: &SecretRef, loaded: &'l Loaded) -> Option<&'l SavedSecret> {
+        let (_, key) = self
+            .entries
+            .iter()
+            .find(|(r, _)| std::ptr::eq(*r, secret))?;
+        loaded.found.get(key)
+    }
+}
+
+/// Save what a good resolve returned. A store problem is a warning only.
+async fn save_resolved(
+    cached: Option<Cached<'_>>,
+    batch: &ResolvedBatch,
+    report: &mut FallbackReport,
+) {
+    let Some(cached) = cached else {
+        return;
+    };
+    // Walks the asked-for refs, not the batch, so a value the provider
+    // returned unasked is never saved.
+    let entries: Vec<(&SecretRef, FallbackKey, SecretValue)> = cached
+        .entries
+        .into_iter()
+        .filter_map(|(r, key)| {
+            let (_, value) = batch.values().iter().find(|(name, _)| name == r.key())?;
+            Some((r, key, value.clone()))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let to_save: Vec<(FallbackKey, SecretValue)> = entries
+        .iter()
+        .map(|(_, key, value)| (key.clone(), value.clone()))
+        .collect();
+    match cached.store.save(&to_save, unix_now()).await {
+        Ok(outcome) => {
+            outcome
+                .notes
+                .iter()
+                .for_each(|note| report.warn_store(note));
+            for (r, _, value) in entries
+                .iter()
+                .filter(|(_, key, _)| outcome.too_long.contains(key))
+            {
+                report.warn_store(too_long_warning(r.key(), value));
+            }
+        }
+        Err(err) => report.warn_store(format!("could not save secret fallback values: {err}")),
+    }
+}
+
+/// Names the variable and the size only, never the value or the reference.
+fn too_long_warning(key: &str, value: &SecretValue) -> String {
+    format!(
+        "secret `{key}` is too long for the fallback store ({} bytes), so it was not saved",
+        value.expose().len()
+    )
+}
+
+/// The batch to reconcile after a provider failed whole: saved values where
+/// there are any, the provider's reason for every other key.
+async fn fall_back(
+    group: &[SecretRef],
+    cached: Option<Cached<'_>>,
+    reason: String,
+    report: &mut FallbackReport,
+) -> ResolvedBatch {
+    let Some(cached) = cached else {
+        return batch_failure(group, reason);
+    };
+    let keys: Vec<FallbackKey> = cached.entries.iter().map(|(_, key)| key.clone()).collect();
+    let loaded = match cached.store.load(&keys).await {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            report.warn_store(format!(
+                "could not read saved secret fallback values: {err}"
+            ));
+            return batch_failure(group, reason);
+        }
+    };
+    loaded.notes.iter().for_each(|note| report.warn_store(note));
+    let mut batch = ResolvedBatch::new();
+    for r in group {
+        match cached.saved(r, &loaded) {
+            Some(saved) => {
+                batch.push_value(r.key(), saved.value.clone());
+                report.uses.push(FallbackUse {
+                    key: r.key().to_string(),
+                    provider: r.provider().to_string(),
+                    saved_at: saved.saved_at,
+                    reason: reason.clone(),
+                });
+            }
+            None => batch.push_failure(r.key(), reason.clone()),
+        }
+    }
+    batch
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// Group refs by provider, keeping first-appearance order of providers and
@@ -355,7 +520,7 @@ fn reconcile(
 
 /// Spread a whole-batch failure across every key in the group, so `optional`
 /// means the same thing whichever way a provider failed.
-fn batch_failure(refs: &[SecretRef], reason: String) -> ResolvedBatch {
+pub(crate) fn batch_failure(refs: &[SecretRef], reason: String) -> ResolvedBatch {
     let mut batch = ResolvedBatch::new();
     for r in refs {
         batch.push_failure(r.key(), reason.clone());
@@ -432,6 +597,8 @@ pub(crate) struct FakeProvider {
     unasked: Vec<(String, String)>,
     /// The batch as a whole fails with this reason, the way an uninstalled `op` does.
     batch_failure: Option<String>,
+    /// Answers `supports_fallback`, the way `OpProvider` does.
+    supports_fallback: bool,
     /// Bumped once per `resolve` call, never once per ref.
     calls: Arc<AtomicUsize>,
     /// Every batch handed to `resolve`, in call order.
@@ -451,6 +618,7 @@ impl FakeProvider {
             omits: Vec::new(),
             unasked: Vec::new(),
             batch_failure: None,
+            supports_fallback: false,
             calls: Arc::new(AtomicUsize::new(0)),
             batches: Arc::new(Mutex::new(Vec::new())),
         }
@@ -513,6 +681,11 @@ impl FakeProvider {
 
     pub(crate) fn named(mut self, name: &'static str) -> Self {
         self.name = name;
+        self
+    }
+
+    pub(crate) fn supporting_fallback(mut self) -> Self {
+        self.supports_fallback = true;
         self
     }
 
@@ -584,10 +757,15 @@ impl SecretProvider for FakeProvider {
             Ok(batch)
         })
     }
+
+    fn supports_fallback(&self) -> bool {
+        self.supports_fallback
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fallback::FakeFallbackStore;
     use super::*;
     use std::ffi::OsString;
     use tempfile::TempDir;
@@ -765,7 +943,7 @@ mod tests {
     async fn no_refs_call_no_provider() {
         let stub = fake("stub");
         let registry = registry_with(stub.clone());
-        assert!(registry.resolve_all(&[]).await.unwrap().is_empty());
+        assert!(registry.resolve_all(&[]).await.unwrap().values.is_empty());
         assert_eq!(stub.calls(), 0);
     }
 
@@ -814,7 +992,7 @@ mod tests {
             secret_ref("B", "p2"),
             secret_ref("C", "p1"),
         ];
-        let pairs = registry.resolve_all(&refs).await.unwrap();
+        let pairs = registry.resolve_all(&refs).await.unwrap().values;
 
         let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, vec!["A", "B", "C"]);
@@ -829,7 +1007,7 @@ mod tests {
             optional_ref("B", "stub"),
             secret_ref("C", "stub"),
         ];
-        let pairs = registry.resolve_all(&refs).await.unwrap();
+        let pairs = registry.resolve_all(&refs).await.unwrap().values;
 
         let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, vec!["A", "C"]);
@@ -854,7 +1032,7 @@ mod tests {
         let stub = FakeProvider::unavailable("op is not installed").named("stub");
         let registry = registry_with(stub);
         let refs = vec![optional_ref("A", "stub"), optional_ref("B", "stub")];
-        assert!(registry.resolve_all(&refs).await.unwrap().is_empty());
+        assert!(registry.resolve_all(&refs).await.unwrap().values.is_empty());
     }
 
     #[tokio::test]
@@ -887,7 +1065,7 @@ mod tests {
     async fn extra_key_in_batch_is_ignored() {
         let registry = registry_with(fake("stub").answering_unasked("UNASKED", "x"));
         let refs = vec![secret_ref("A", "stub")];
-        let pairs = registry.resolve_all(&refs).await.unwrap();
+        let pairs = registry.resolve_all(&refs).await.unwrap().values;
 
         let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, vec!["A"]);
@@ -924,7 +1102,8 @@ mod tests {
         let pairs = registry
             .resolve_all(&[secret_ref("A", "foo")])
             .await
-            .unwrap();
+            .unwrap()
+            .values;
 
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0, "A");
@@ -942,6 +1121,7 @@ mod tests {
                 .resolve_all(&[optional_ref("A", "foo")])
                 .await
                 .unwrap()
+                .values
                 .is_empty()
         );
 
@@ -957,12 +1137,254 @@ mod tests {
 
     #[test]
     fn registry_keeps_the_workspace_it_was_built_with() {
-        let registry = ProviderRegistry::with_builtins(Path::new("/workspace"));
+        let registry = ProviderRegistry::with_builtins(
+            Path::new("/workspace"),
+            super::super::DEFAULT_OP_TIMEOUT,
+        );
         assert_eq!(registry.workspace(), Path::new("/workspace"));
         assert_eq!(
             registry.known_names(),
             vec!["env", "exec", "file", "keychain", "op"]
         );
+    }
+
+    #[test]
+    fn op_is_the_only_built_in_that_supports_the_fallback() {
+        let registry = ProviderRegistry::with_builtins(
+            Path::new("/workspace"),
+            super::super::DEFAULT_OP_TIMEOUT,
+        );
+        let supporting: Vec<&str> = registry
+            .known_names()
+            .into_iter()
+            .filter(|name| match registry.lookup("KEY", name).unwrap() {
+                ProviderLookup::BuiltIn(provider) => provider.supports_fallback(),
+                ProviderLookup::Plugin(_) => false,
+            })
+            .collect();
+        assert_eq!(supporting, ["op"]);
+    }
+
+    fn op_registry(provider: FakeProvider, store: &FakeFallbackStore) -> ProviderRegistry {
+        registry_with(provider.named("op").supporting_fallback())
+            .with_fallback(Box::new(store.clone()))
+    }
+
+    fn key_of(key: &str, provider: &str) -> FallbackKey {
+        fallback_key(&secret_ref(key, provider))
+    }
+
+    #[tokio::test]
+    async fn a_whole_batch_failure_serves_the_saved_value_and_records_the_use() {
+        let store =
+            FakeFallbackStore::new().with_saved(key_of("A", "op"), "saved-sentinel", 1_782_000_000);
+        let registry = op_registry(FakeProvider::unavailable("op is not signed in"), &store);
+        let resolution = registry
+            .resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap();
+
+        assert_eq!(resolution.values[0].1.expose(), "saved-sentinel");
+        assert_eq!(
+            resolution.report.uses,
+            vec![FallbackUse {
+                key: "A".into(),
+                provider: "op".into(),
+                saved_at: 1_782_000_000,
+                reason: "op is not signed in".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_good_resolve_saves_the_values_with_a_timestamp() {
+        let store = FakeFallbackStore::new();
+        let registry = op_registry(FakeProvider::answering(&[("A", "alpha")]), &store);
+        registry
+            .resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap();
+
+        let saved = store.saved();
+        let item = &saved[&key_of("A", "op")];
+        assert_eq!(item.value.expose(), "alpha");
+        assert!(item.saved_at > 0);
+    }
+
+    #[tokio::test]
+    async fn a_save_error_keeps_the_values_and_adds_one_store_warning() {
+        let store = FakeFallbackStore::new().failing_save("keychain locked");
+        let registry = op_registry(FakeProvider::answering(&[("A", "alpha")]), &store);
+        let resolution = registry
+            .resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap();
+
+        assert_eq!(resolution.values[0].1.expose(), "alpha");
+        let warnings = resolution.report.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("could not save"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_load_error_warns_and_every_key_fails_as_before() {
+        let store = FakeFallbackStore::new().failing_load("keychain locked");
+        let registry = op_registry(FakeProvider::unavailable("op is down"), &store);
+
+        let optional = registry
+            .resolve_all(&[optional_ref("A", "op")])
+            .await
+            .unwrap();
+        assert!(optional.values.is_empty());
+        let warnings = optional.report.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("could not read"), "{warnings:?}");
+
+        let err = registry
+            .resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("op is down"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_value_too_long_to_save_is_named_by_its_variable() {
+        let store = FakeFallbackStore::new().with_max_value_len(4);
+        let registry = op_registry(
+            FakeProvider::answering(&[("LONG_TOKEN", "long-sentinel"), ("B", "ok")]),
+            &store,
+        );
+        let resolution = registry
+            .resolve_all(&[
+                secret_ref("LONG_TOKEN", "op"),
+                SecretRef::new("B", "op", "d/e/f").unwrap(),
+            ])
+            .await
+            .unwrap();
+
+        let warnings = resolution.report.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`LONG_TOKEN`"), "{warnings:?}");
+        assert!(warnings[0].contains("13 bytes"), "{warnings:?}");
+        assert!(!warnings[0].contains("long-sentinel"), "{warnings:?}");
+        assert!(!warnings[0].contains("a/b/c"), "{warnings:?}");
+        assert_eq!(store.saved().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_value_the_provider_returned_unasked_is_never_saved() {
+        let store = FakeFallbackStore::new();
+        let registry = op_registry(
+            FakeProvider::answering(&[("A", "alpha")]).answering_unasked("EXTRA", "extra-value"),
+            &store,
+        );
+        registry
+            .resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap();
+
+        let saved = store.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[&key_of("A", "op")].value.expose(), "alpha");
+    }
+
+    #[tokio::test]
+    async fn a_group_makes_one_save_call_and_one_load_call() {
+        let refs = vec![secret_ref("A", "op"), secret_ref("B", "op")];
+
+        let store = FakeFallbackStore::new();
+        let registry = op_registry(FakeProvider::answers_everything(), &store);
+        registry.resolve_all(&refs).await.unwrap();
+        assert_eq!((store.save_calls(), store.load_calls()), (1, 0));
+
+        let store = FakeFallbackStore::new()
+            .with_saved(key_of("A", "op"), "a", 1)
+            .with_saved(key_of("B", "op"), "b", 1);
+        let registry = op_registry(FakeProvider::unavailable("down"), &store);
+        registry.resolve_all(&refs).await.unwrap();
+        assert_eq!((store.save_calls(), store.load_calls()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_per_key_failure_never_consults_the_store() {
+        let store = FakeFallbackStore::new().with_saved(key_of("B", "op"), "saved", 1);
+        let registry = op_registry(
+            FakeProvider::answering(&[("A", "alpha")]).also_failing_for("B"),
+            &store,
+        );
+        let err = registry
+            .resolve_all(&[secret_ref("A", "op"), secret_ref("B", "op")])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DevError::SecretResolution { ref key, .. } if key == "B"));
+        assert_eq!(store.load_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_op_group_falls_back_beside_a_failing_other_group() {
+        let store = FakeFallbackStore::new()
+            .with_saved(key_of("A", "op"), "saved-a", 1)
+            .with_saved(key_of("B", "fake"), "saved-b", 1);
+        let mut registry = op_registry(FakeProvider::unavailable("op down"), &store);
+        registry.register(Box::new(
+            FakeProvider::unavailable("fake down").named("fake"),
+        ));
+        let refs = vec![secret_ref("A", "op"), optional_ref("B", "fake")];
+        let resolution = registry.resolve_all(&refs).await.unwrap();
+
+        let keys: Vec<&str> = resolution
+            .report
+            .uses
+            .iter()
+            .map(|u| u.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["A"]);
+        assert_eq!(resolution.values.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_cacheable_means_no_store_calls() {
+        let store = FakeFallbackStore::new();
+        let mut registry = op_registry(FakeProvider::answers_everything(), &store);
+        registry.register(Box::new(fake("other")));
+        let refs = vec![
+            secret_ref("A", "other"),
+            secret_ref("B", "op").with_cache(false),
+        ];
+        registry.resolve_all(&refs).await.unwrap();
+        assert_eq!((store.save_calls(), store.load_calls()), (0, 0));
+
+        let down = FakeFallbackStore::new();
+        let registry = op_registry(FakeProvider::unavailable("down"), &down);
+        registry
+            .resolve_all(&[optional_ref("B", "op").with_cache(false)])
+            .await
+            .unwrap();
+        assert_eq!((down.save_calls(), down.load_calls()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn no_refs_make_no_store_calls() {
+        let store = FakeFallbackStore::new();
+        let registry = op_registry(FakeProvider::answers_everything(), &store);
+        registry.resolve_all(&[]).await.unwrap();
+        assert_eq!((store.save_calls(), store.load_calls()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_fallback_support_never_touches_the_store() {
+        let store = FakeFallbackStore::new().with_saved(key_of("A", "op"), "saved", 1);
+        let live = registry_with(FakeProvider::answers_everything().named("op"))
+            .with_fallback(Box::new(store.clone()));
+        live.resolve_all(&[secret_ref("A", "op")]).await.unwrap();
+        let down = registry_with(FakeProvider::unavailable("down").named("op"))
+            .with_fallback(Box::new(store.clone()));
+        down.resolve_all(&[secret_ref("A", "op")])
+            .await
+            .unwrap_err();
+
+        assert_eq!((store.save_calls(), store.load_calls()), (0, 0));
     }
 
     #[tokio::test]

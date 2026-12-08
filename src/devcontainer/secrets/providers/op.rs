@@ -25,6 +25,7 @@
 //! would never fire. The retry runs on the failure path only, and the inject
 //! already unlocked the session, so it adds no authorization prompt.
 
+use crate::devcontainer::secrets::provider::batch_failure;
 use crate::devcontainer::secrets::{ResolvedBatch, SecretProvider, SecretRef, SecretValue};
 use crate::error::DevError;
 use crate::runtime::BoxFut;
@@ -36,25 +37,24 @@ use tokio::io::AsyncWriteExt;
 /// The provider name, and the name every error is attributed to.
 const PROVIDER: &str = "op";
 
-/// The bound on one `op` invocation, not on a whole batch. Far above any
-/// legitimate interaction (a biometric prompt is seconds, a typed password tens
-/// of seconds) and still short enough to bound a hang from a prompt nobody can
-/// see, because stderr is piped.
-const OP_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Stderr fragments that mean `op` could not authorize. Checked before the
 /// not-found table: `op read` wraps its own failure text around the client
 /// error, so both tables can match one line and the authorization problem is
 /// the real one.
-const NOT_AUTHORIZED: [&str; 7] = [
+const NOT_AUTHORIZED: [&str; 6] = [
     "account is not signed in",
     "not currently signed in",
     "error initializing client",
     "multiple accounts found",
     "found no accounts for filter",
-    "authorization prompt dismissed",
     "session expired",
 ];
+
+/// Stderr fragments that mean someone saw the 1Password prompt and said no.
+/// Checked first, and kept out of [`NOT_AUTHORIZED`] because a refusal is an
+/// answer rather than an outage: it fails every key one by one instead of the
+/// whole batch, so the registry never serves a saved copy over it.
+const DISMISSED: [&str; 1] = ["authorization prompt dismissed"];
 
 /// Stderr fragments that mean the reference does not name anything. Reported
 /// against the one key it belongs to, so `optional` can do its job.
@@ -78,20 +78,22 @@ const ACCOUNT_PROBLEM: [&str; 2] = ["multiple accounts found", "found no account
 #[allow(dead_code)]
 pub struct OpProvider {
     runner: Box<dyn OpRunner>,
+    timeout: Duration,
 }
 
 #[allow(dead_code)]
 impl OpProvider {
     /// The provider production uses: a real `op` on `PATH`.
-    pub fn new() -> Self {
+    pub fn new(timeout: Duration) -> Self {
         OpProvider {
             runner: Box::new(RealOp),
+            timeout,
         }
     }
 
     #[cfg(test)]
-    fn with_runner(runner: Box<dyn OpRunner>) -> Self {
-        OpProvider { runner }
+    fn with_runner(runner: Box<dyn OpRunner>, timeout: Duration) -> Self {
+        OpProvider { runner, timeout }
     }
 
     /// Validate every ref, group the survivors by account, run one `op inject`
@@ -108,8 +110,15 @@ impl OpProvider {
 
         let nonce = nonce();
         for (account, indices) in group_by_account(&valid) {
-            self.resolve_group(refs, &indices, account.as_deref(), &nonce, &mut batch)
-                .await?;
+            match self
+                .resolve_group(refs, &indices, account.as_deref(), &nonce, &mut batch)
+                .await
+            {
+                Ok(()) => {}
+                Err(Halt::Failed(err)) => return Err(err),
+                // The same reason a whole-batch failure would carry to each key.
+                Err(Halt::Dismissed(reason)) => return Ok(batch_failure(refs, reason)),
+            }
         }
         Ok(batch)
     }
@@ -122,7 +131,7 @@ impl OpProvider {
         account: Option<&str>,
         nonce: &str,
         batch: &mut ResolvedBatch,
-    ) -> Result<(), DevError> {
+    ) -> Result<(), Halt> {
         let template = build_template(refs, indices, nonce);
         let outcome = self
             .run_bounded(&inject_argv(account), Some(&template))
@@ -134,21 +143,19 @@ impl OpProvider {
             }
             return Ok(());
         }
-
-        match classify(&outcome.stderr) {
-            OpFailure::NotAuthorized => Err(not_authorized_error(&outcome.stderr)),
-            OpFailure::Other => Err(unclassified_error(outcome.code, &outcome.stderr)),
-            // One ref needs no retry: stderr is already unambiguous.
-            OpFailure::NotFound if indices.len() == 1 => {
-                let secret = &refs[indices[0]];
-                batch.push_failure(
-                    secret.key(),
-                    not_found_reason(secret.reference(), &outcome.stderr),
-                );
-                Ok(())
-            }
-            OpFailure::NotFound => self.retry_individually(refs, indices, account, batch).await,
+        if let Some(halt) = halt_for(&outcome) {
+            return Err(halt);
         }
+        // One ref needs no retry: stderr is already unambiguous.
+        if let [index] = indices {
+            let secret = &refs[*index];
+            batch.push_failure(
+                secret.key(),
+                not_found_reason(secret.reference(), &outcome.stderr),
+            );
+            return Ok(());
+        }
+        self.retry_individually(refs, indices, account, batch).await
     }
 
     /// Re-resolve a failed group one ref at a time, so each not-found lands on
@@ -160,7 +167,7 @@ impl OpProvider {
         indices: &[usize],
         account: Option<&str>,
         batch: &mut ResolvedBatch,
-    ) -> Result<(), DevError> {
+    ) -> Result<(), Halt> {
         for &index in indices {
             let secret = &refs[index];
             let uri = op_uri(secret.reference());
@@ -169,16 +176,15 @@ impl OpProvider {
                 batch.push_value(secret.key(), SecretValue::new(outcome.stdout));
                 continue;
             }
-            match classify(&outcome.stderr) {
-                // Authorization was lost mid-flight; the remaining reads would
-                // each report the same thing.
-                OpFailure::NotAuthorized => return Err(not_authorized_error(&outcome.stderr)),
-                OpFailure::Other => return Err(unclassified_error(outcome.code, &outcome.stderr)),
-                OpFailure::NotFound => batch.push_failure(
-                    secret.key(),
-                    not_found_reason(secret.reference(), &outcome.stderr),
-                ),
+            // Authorization was lost mid-flight; the remaining reads would each
+            // report the same thing.
+            if let Some(halt) = halt_for(&outcome) {
+                return Err(halt);
             }
+            batch.push_failure(
+                secret.key(),
+                not_found_reason(secret.reference(), &outcome.stderr),
+            );
         }
         Ok(())
     }
@@ -190,17 +196,10 @@ impl OpProvider {
         args: &[String],
         stdin: Option<&str>,
     ) -> Result<OpOutcome, DevError> {
-        match tokio::time::timeout(OP_TIMEOUT, self.runner.run(args, stdin)).await {
+        match tokio::time::timeout(self.timeout, self.runner.run(args, stdin)).await {
             Ok(outcome) => outcome,
-            Err(_) => Err(timed_out_error()),
+            Err(_) => Err(timed_out_error(self.timeout)),
         }
-    }
-}
-
-#[allow(dead_code)]
-impl Default for OpProvider {
-    fn default() -> Self {
-        OpProvider::new()
     }
 }
 
@@ -211,6 +210,10 @@ impl SecretProvider for OpProvider {
 
     fn resolve<'a>(&'a self, refs: &'a [SecretRef]) -> BoxFut<'a, ResolvedBatch> {
         Box::pin(self.resolve_batch(refs))
+    }
+
+    fn supports_fallback(&self) -> bool {
+        true
     }
 }
 
@@ -242,26 +245,19 @@ struct RealOp;
 
 impl OpRunner for RealOp {
     fn run<'a>(&'a self, args: &'a [String], stdin: Option<&'a str>) -> BoxFut<'a, OpOutcome> {
-        Box::pin(spawn_op(args, stdin))
+        Box::pin(run_program(PROVIDER, args, stdin))
     }
 }
 
 /// The child inherits dev's environment, so `OP_SERVICE_ACCOUNT_TOKEN`,
 /// `OP_SESSION_*`, `OP_ACCOUNT`, `HOME`, and `PATH` keep working. No secret
 /// value is ever put into the child's environment.
-async fn spawn_op(args: &[String], stdin: Option<&str>) -> Result<OpOutcome, DevError> {
-    let mut child = tokio::process::Command::new(PROVIDER)
-        .args(args)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_installed_error(),
-            _ => spawn_error(&e),
-        })?;
-
+async fn run_program(
+    program: &str,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<OpOutcome, DevError> {
+    let mut child = spawn_piped(program, args)?;
     let template = stdin.unwrap_or_default().to_string();
     let mut pipe = child
         .stdin
@@ -294,14 +290,62 @@ async fn spawn_op(args: &[String], stdin: Option<&str>) -> Result<OpOutcome, Dev
     })
 }
 
+fn spawn_piped(program: &str, args: &[String]) -> Result<tokio::process::Child, DevError> {
+    // `run_bounded` abandons the run when the timeout fires, and a dropped
+    // tokio child is otherwise left running.
+    tokio::process::Command::new(program)
+        .kill_on_drop(true)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => not_installed_error(),
+            _ => spawn_error(&e),
+        })
+}
+
 /// How a non-zero `op` exit is read. Not-installed is deliberately absent: it
 /// is a spawn error, not a classification of stderr, and keeping it out stops
 /// anyone from matching it here.
 #[derive(Debug, PartialEq, Eq)]
 enum OpFailure {
+    Dismissed,
     NotAuthorized,
     NotFound,
     Other,
+}
+
+/// Why one account group stopped the rest of the batch.
+enum Halt {
+    /// The whole batch fails, which is what lets the registry fall back.
+    Failed(DevError),
+    /// The prompt was dismissed: every key fails with this reason instead.
+    Dismissed(String),
+}
+
+impl From<DevError> for Halt {
+    fn from(err: DevError) -> Self {
+        Halt::Failed(err)
+    }
+}
+
+/// What a failed run stops the batch with, or `None` for a not-found, which
+/// belongs to one key.
+fn halt_for(outcome: &OpOutcome) -> Option<Halt> {
+    match classify(&outcome.stderr) {
+        OpFailure::Dismissed => Some(Halt::Dismissed(not_authorized_reason(&outcome.stderr))),
+        OpFailure::NotAuthorized => Some(Halt::Failed(provider_error(not_authorized_reason(
+            &outcome.stderr,
+        )))),
+        OpFailure::Other => Some(Halt::Failed(unclassified_error(
+            outcome.code,
+            &outcome.stderr,
+        ))),
+        OpFailure::NotFound => None,
+    }
 }
 
 /// The reference as `op` wants it. Both spellings reach this provider: the URI
@@ -451,11 +495,13 @@ fn push_account(argv: &mut Vec<String>, account: Option<&str>) {
     }
 }
 
-/// Read a non-zero exit off stderr. Authorization is checked first; see
-/// [`NOT_AUTHORIZED`].
+/// Read a non-zero exit off stderr. A dismissed prompt is checked first, then
+/// authorization ahead of not-found; see [`DISMISSED`] and [`NOT_AUTHORIZED`].
 fn classify(stderr: &str) -> OpFailure {
     let text = stderr.to_lowercase();
-    if NOT_AUTHORIZED.iter().any(|hint| text.contains(hint)) {
+    if DISMISSED.iter().any(|hint| text.contains(hint)) {
+        OpFailure::Dismissed
+    } else if NOT_AUTHORIZED.iter().any(|hint| text.contains(hint)) {
         OpFailure::NotAuthorized
     } else if NOT_FOUND.iter().any(|hint| text.contains(hint)) {
         OpFailure::NotFound
@@ -482,15 +528,18 @@ fn spawn_error(e: &std::io::Error) -> DevError {
     provider_error(format!("could not run `op`: {e}"))
 }
 
-fn timed_out_error() -> DevError {
+fn timed_out_error(timeout: Duration) -> DevError {
     provider_error(format!(
         "`op` did not respond within {}s; run `op signin` in a terminal first, because an \
-         interactive prompt from `op` is not visible from here",
-        OP_TIMEOUT.as_secs()
+         interactive prompt from `op` is not visible from here. The bound is set by \
+         `dev base config set secrets.opTimeoutSeconds <seconds>`",
+        timeout.as_secs()
     ))
 }
 
-fn not_authorized_error(stderr: &str) -> DevError {
+/// Shared by both authorization classes, so a dismissal's per-key reason reads
+/// exactly as the whole-batch error did.
+fn not_authorized_reason(stderr: &str) -> String {
     let mut reason = format!(
         "`op` is not authorized; run `op signin`: {}",
         detail(stderr)
@@ -503,7 +552,7 @@ fn not_authorized_error(stderr: &str) -> DevError {
             "; with more than one account configured, set `\"account\"` in the secret's object form",
         );
     }
-    provider_error(reason)
+    reason
 }
 
 fn unclassified_error(code: Option<i32>, stderr: &str) -> DevError {
@@ -719,8 +768,21 @@ mod tests {
         refs: &[SecretRef],
         replies: Vec<FakeReply>,
     ) -> (Result<ResolvedBatch, DevError>, FakeOp) {
+        resolve_with_timeout(
+            refs,
+            replies,
+            crate::devcontainer::secrets::DEFAULT_OP_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn resolve_with_timeout(
+        refs: &[SecretRef],
+        replies: Vec<FakeReply>,
+        timeout: Duration,
+    ) -> (Result<ResolvedBatch, DevError>, FakeOp) {
         let fake = FakeOp::answering(replies);
-        let provider = OpProvider::with_runner(Box::new(fake.clone()));
+        let provider = OpProvider::with_runner(Box::new(fake.clone()), timeout);
         let batch = provider.resolve(refs).await;
         (batch, fake)
     }
@@ -748,7 +810,10 @@ mod tests {
 
     #[test]
     fn provider_name_is_op() {
-        assert_eq!(OpProvider::new().name(), "op");
+        assert_eq!(
+            OpProvider::new(crate::devcontainer::secrets::DEFAULT_OP_TIMEOUT).name(),
+            "op"
+        );
     }
 
     #[test]
@@ -917,7 +982,7 @@ mod tests {
 
     #[test]
     fn timed_out_message_points_at_signin_and_not_at_the_install() {
-        let msg = timed_out_error().to_string();
+        let msg = timed_out_error(Duration::from_secs(120)).to_string();
         assert!(msg.contains("op signin"), "{msg}");
         assert!(!msg.contains("brew install"), "{msg}");
         assert!(msg.contains("120"), "names the bound: {msg}");
@@ -1186,6 +1251,120 @@ mod tests {
         assert!(!msg.contains("account\" in the secret"), "{msg}");
     }
 
+    const DISMISSED_STDERR: &str =
+        "[ERROR] 2026/12/07 authorization prompt dismissed, please try again";
+    const DISMISSED_REASON: &str = "`op` is not authorized; run `op signin`: \
+         [ERROR] 2026/12/07 authorization prompt dismissed, please try again";
+
+    fn reasons(batch: &ResolvedBatch) -> Vec<(&str, &str)> {
+        batch
+            .failures()
+            .iter()
+            .map(|f| (f.key.as_str(), f.reason.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn classify_reads_a_dismissed_prompt_apart_from_not_signed_in() {
+        assert_eq!(classify(DISMISSED_STDERR), OpFailure::Dismissed);
+        let wrapped = format!("[ERROR] could not read secret 'op://a/b/c': {DISMISSED_STDERR}");
+        assert_eq!(classify(&wrapped), OpFailure::Dismissed);
+    }
+
+    /// A dismissal is an answer, not an outage, so it is not a whole-batch
+    /// `Err` (the one thing the registry falls back on). Every key fails with
+    /// the reason the batch error used to carry, values from an earlier
+    /// account group included.
+    #[tokio::test]
+    async fn a_dismissed_prompt_fails_every_key_with_the_unchanged_reason() {
+        let refs = vec![
+            with_account("A", "v/i/a", serde_json::json!("one")),
+            with_account("B", "v/i/b", serde_json::json!("two")),
+        ];
+        let (batch, fake) = resolve_with(
+            &refs,
+            vec![
+                FakeReply::injected(&["alpha"]),
+                FakeReply::failed(DISMISSED_STDERR),
+            ],
+        )
+        .await;
+
+        let batch = batch.expect("a dismissal is per-key, never a whole-batch Err");
+        assert!(pairs(&batch).is_empty(), "{:?}", pairs(&batch));
+        assert_eq!(
+            reasons(&batch),
+            vec![("A", DISMISSED_REASON), ("B", DISMISSED_REASON)]
+        );
+        assert_eq!(fake.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_dismissed_during_the_retry_fails_every_key() {
+        let refs = vec![secret_ref("A", "v/i/a"), secret_ref("B", "v/i/b")];
+        let (batch, fake) = resolve_with(
+            &refs,
+            vec![
+                FakeReply::failed("[ERROR] could not find item b"),
+                FakeReply::failed(DISMISSED_STDERR),
+                FakeReply::read("beta"),
+            ],
+        )
+        .await;
+
+        let batch = batch.expect("a dismissal is per-key, never a whole-batch Err");
+        assert_eq!(
+            reasons(&batch),
+            vec![("A", DISMISSED_REASON), ("B", DISMISSED_REASON)]
+        );
+        assert_eq!(fake.call_count(), 2, "stopped at the dismissal");
+    }
+
+    /// The registry over a real `OpProvider` whose `op` dismisses the prompt,
+    /// with a saved copy of every key the store could serve.
+    fn dismissing_registry(
+        refs: &[SecretRef],
+    ) -> (
+        crate::devcontainer::secrets::ProviderRegistry,
+        crate::devcontainer::secrets::fallback::FakeFallbackStore,
+    ) {
+        use crate::devcontainer::secrets::fallback::{FakeFallbackStore, fallback_key};
+        use crate::devcontainer::secrets::{PluginPath, ProviderRegistry};
+
+        let store = refs.iter().fold(FakeFallbackStore::new(), |store, r| {
+            store.with_saved(fallback_key(r), "saved-sentinel", 1)
+        });
+        let fake = FakeOp::answering(vec![FakeReply::failed(DISMISSED_STDERR)]);
+        let mut registry =
+            ProviderRegistry::empty(std::path::Path::new("/workspace"), PluginPath::default())
+                .with_fallback(Box::new(store.clone()));
+        registry.register(Box::new(OpProvider::with_runner(
+            Box::new(fake),
+            crate::devcontainer::secrets::DEFAULT_OP_TIMEOUT,
+        )));
+        (registry, store)
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_prompt_never_serves_a_saved_copy() {
+        let required = [secret_ref("A", "v/i/a")];
+        let (registry, store) = dismissing_registry(&required);
+        let err = registry.resolve_all(&required).await.unwrap_err();
+        assert!(
+            matches!(&err, DevError::SecretResolution { key, reason, .. }
+                if key == "A" && reason == DISMISSED_REASON),
+            "{err:?}"
+        );
+        assert_eq!(store.load_calls(), 0);
+
+        let optional = [secret_ref("A", "v/i/a").with_optional(true)];
+        let (registry, store) = dismissing_registry(&optional);
+        let resolution = registry.resolve_all(&optional).await.unwrap();
+        assert!(resolution.values.is_empty());
+        assert!(resolution.report.uses.is_empty());
+        assert_eq!(store.load_calls(), 0);
+    }
+
     #[tokio::test]
     async fn an_account_problem_points_at_the_account_option() {
         for stderr in [
@@ -1216,7 +1395,10 @@ mod tests {
     async fn a_spawn_failure_reports_that_op_is_not_installed() {
         let refs = vec![secret_ref("A", "v/i/a")];
         let fake = FakeOp::answering(vec![FakeReply::Error(not_installed_error())]);
-        let provider = OpProvider::with_runner(Box::new(fake));
+        let provider = OpProvider::with_runner(
+            Box::new(fake),
+            crate::devcontainer::secrets::DEFAULT_OP_TIMEOUT,
+        );
         let msg = provider.resolve(&refs).await.unwrap_err().to_string();
 
         assert!(msg.contains("brew install 1password-cli"), "{msg}");
@@ -1307,13 +1489,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_op_times_out() {
+    async fn a_stalled_op_times_out_at_the_configured_timeout() {
         let refs = vec![secret_ref("A", "v/i/a")];
-        let (batch, _) = resolve_with(&refs, vec![FakeReply::Stall]).await;
+        let start = tokio::time::Instant::now();
+        let (batch, _) =
+            resolve_with_timeout(&refs, vec![FakeReply::Stall], Duration::from_secs(7)).await;
 
+        assert_eq!(start.elapsed(), Duration::from_secs(7));
         let msg = batch.unwrap_err().to_string();
         assert!(msg.contains("did not respond"), "{msg}");
+        assert!(msg.contains("7s"), "{msg}");
         assert!(msg.contains("op signin"), "{msg}");
+        assert!(msg.contains("secrets.opTimeoutSeconds"), "{msg}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1323,17 +1510,79 @@ mod tests {
             secret_ref("B", "v/i/b"),
             secret_ref("C", "v/i/c"),
         ];
-        let (batch, fake) = resolve_with(
+        let start = tokio::time::Instant::now();
+        let (batch, fake) = resolve_with_timeout(
             &refs,
             vec![
                 FakeReply::failed("[ERROR] could not find item b"),
                 FakeReply::read("alpha"),
                 FakeReply::Stall,
             ],
+            Duration::from_secs(7),
         )
         .await;
 
         assert!(batch.unwrap_err().to_string().contains("did not respond"));
         assert_eq!(fake.call_count(), 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(7));
+    }
+
+    fn process_is_running(pid: i32) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_kills_the_op_child() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pid_file = dir.path().join("op.pid");
+        let dir_arg = dir.path().to_string_lossy().into_owned();
+        let args: Vec<String> = [
+            "-c",
+            "echo $$ > \"$1/op.pid\"; exec sleep 3031",
+            "sh",
+            &dir_arg,
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+
+        let mut pid: Option<i32> = None;
+        {
+            let run = run_program("sh", &args, None);
+            tokio::pin!(run);
+            let wait_for_pid = async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file)
+                        && let Ok(n) = text.trim().parse::<i32>()
+                    {
+                        return n;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut run => panic!("the child exited on its own"),
+                n = wait_for_pid => pid = Some(n),
+                _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+            }
+        }
+        let pid = pid.expect("the child never wrote its pid");
+
+        let mut dead = false;
+        for _ in 0..100 {
+            if !process_is_running(pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(dead, "the child outlived its dropped future");
     }
 }

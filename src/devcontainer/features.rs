@@ -1485,7 +1485,7 @@ mod tests {
         );
 
         drop((lock, other));
-        let (home, _lock) = super::claim_test_home(root.path());
+        let (home, _lock) = reclaim_first_slot(root.path());
         assert_eq!(home, slots.join("slot-0"), "a released slot is reused");
         assert!(!home.join("kept").exists(), "and emptied");
         let dirs = std::fs::read_dir(&slots)
@@ -1494,6 +1494,21 @@ mod tests {
             .filter(|e| e.path().is_dir())
             .count();
         assert_eq!(dirs, 2);
+    }
+
+    /// A child forked by a parallel test holds a copy of every open descriptor
+    /// until its exec closes it, and the copy keeps the flock. So a slot just
+    /// released can look held for a moment; give it until the deadline.
+    fn reclaim_first_slot(root: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let claimed = super::claim_test_home(root);
+            if claimed.0.ends_with("slot-0") || std::time::Instant::now() > deadline {
+                return claimed;
+            }
+            drop(claimed);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn feature(id: &str) -> ResolvedFeature {

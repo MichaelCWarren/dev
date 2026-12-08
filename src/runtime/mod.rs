@@ -27,7 +27,8 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::devcontainer::jsonc::parse_jsonc;
-use crate::devcontainer::secrets::SecretValue;
+use crate::devcontainer::secrets::settings::{parse_fallback, parse_op_timeout};
+use crate::devcontainer::secrets::{DEFAULT_OP_TIMEOUT, SecretSettings, SecretValue};
 use crate::runtime::terminal_relay::UnitFut;
 use crate::util::paths::DevHome;
 
@@ -39,6 +40,8 @@ pub(crate) const DOCKER_SOCKET_PROPERTY: &str = "dockerSocket";
 /// "may" and "will" is what let a cloned repository turn the relay on for
 /// itself.
 pub(crate) const ALLOW_RELAY_PROPERTY: &str = "sshAgent.allowRelay";
+pub(crate) const SECRETS_FALLBACK_PROPERTY: &str = "secrets.fallback";
+pub(crate) const OP_TIMEOUT_PROPERTY: &str = "secrets.opTimeoutSeconds";
 /// The key a project asks with, named here so the messages about the pair and
 /// the base-layer refusal spell it the same way.
 pub(crate) const RELAY_PROPERTY: &str = "sshAgent.relay";
@@ -662,6 +665,79 @@ pub(crate) fn ssh_agent_relay_allowed_in(dev_home: &DevHome) -> bool {
         .value(ALLOW_RELAY_PROPERTY)
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The secret settings, read from `~/.dev/base/devcontainer.json` alone, never
+/// from the merged config: a project layer must not be able to write these
+/// keys. `--no-base` does not reach them, for the same reason it does not
+/// reach `defaultRuntime`.
+///
+/// A bad value warns and never fails the command, because this feature exists
+/// to make `dev exec` work when nobody is at the Mac.
+pub(crate) fn secret_settings_in(dev_home: &DevHome) -> (SecretSettings, Vec<String>) {
+    let base = BaseConfig::read(dev_home);
+    let mut warnings = Vec::new();
+    let fallback = fallback_setting(&base, &mut warnings);
+    let op_timeout = op_timeout_setting(&base, &mut warnings);
+    (
+        SecretSettings {
+            fallback,
+            op_timeout,
+        },
+        warnings,
+    )
+}
+
+/// Off unless the base config says `true`. A value that is not a bool reads as
+/// off too: failing toward "nothing is saved" matches how `allowRelay` fails
+/// closed.
+fn fallback_setting(base: &BaseConfig, warnings: &mut Vec<String>) -> bool {
+    let Some(value) = base.value(SECRETS_FALLBACK_PROPERTY) else {
+        return SecretSettings::default().fallback;
+    };
+    parse_fallback(value).unwrap_or_else(|| {
+        warnings.push(bad_secret_setting_warning(
+            base,
+            SECRETS_FALLBACK_PROPERTY,
+            value,
+            "the secret fallback is off until it is fixed",
+            "<true|false>",
+        ));
+        false
+    })
+}
+
+fn op_timeout_setting(base: &BaseConfig, warnings: &mut Vec<String>) -> std::time::Duration {
+    let Some(value) = base.value(OP_TIMEOUT_PROPERTY) else {
+        return DEFAULT_OP_TIMEOUT;
+    };
+    parse_op_timeout(value).unwrap_or_else(|| {
+        warnings.push(bad_secret_setting_warning(
+            base,
+            OP_TIMEOUT_PROPERTY,
+            value,
+            &format!(
+                "using the default of {} seconds",
+                DEFAULT_OP_TIMEOUT.as_secs()
+            ),
+            "<seconds>",
+        ));
+        DEFAULT_OP_TIMEOUT
+    })
+}
+
+fn bad_secret_setting_warning(
+    base: &BaseConfig,
+    property: &str,
+    value: &serde_json::Value,
+    consequence: &str,
+    example: &str,
+) -> String {
+    format!(
+        "Warning: {property} in {} is {value}, which is not accepted; {consequence}. \
+         Run `dev base config set {property} {example}` to fix it.",
+        base.path.display()
+    )
 }
 
 /// The `&DevHome` seam the tests drive; production reads the base config once
@@ -1900,5 +1976,68 @@ mod tests {
         assert!(rendered.contains("SECRET"), "{rendered}");
         assert!(rendered.contains("***"), "{rendered}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
+    }
+
+    #[test]
+    fn secret_settings_default_when_the_base_sets_nothing() {
+        let expected = SecretSettings {
+            fallback: false,
+            op_timeout: std::time::Duration::from_secs(30),
+        };
+        for content in [
+            None,
+            Some("{}"),
+            Some(r#"{"secrets":true}"#),
+            Some(r#"{"secrets":"#),
+        ] {
+            let (_dir, home) = dev_home_with_base_config(content);
+            let (settings, warnings) = secret_settings_in(&home);
+            assert_eq!(settings, expected, "{content:?}");
+            assert!(warnings.is_empty(), "{content:?}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn secret_settings_are_read_from_the_base_config() {
+        let (_dir, home) = dev_home_with_base_config(Some(
+            r#"{"secrets":{"fallback":true,"opTimeoutSeconds":7}}"#,
+        ));
+        let (settings, warnings) = secret_settings_in(&home);
+        assert!(settings.fallback);
+        assert_eq!(settings.op_timeout, std::time::Duration::from_secs(7));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_bad_op_timeout_warns_and_uses_thirty_seconds() {
+        for bad in ["0", "-5", "1.5", r#""30""#, "true"] {
+            let (_dir, home) = dev_home_with_base_config(Some(&format!(
+                r#"{{"secrets":{{"opTimeoutSeconds":{bad}}}}}"#
+            )));
+            let (settings, warnings) = secret_settings_in(&home);
+            assert_eq!(
+                settings.op_timeout,
+                std::time::Duration::from_secs(30),
+                "{bad}"
+            );
+            assert_eq!(warnings.len(), 1, "{bad}: {warnings:?}");
+            let w = &warnings[0];
+            assert!(w.starts_with("Warning: "), "{w}");
+            assert!(w.contains("secrets.opTimeoutSeconds"), "{w}");
+            assert!(w.contains(&home.base_config().display().to_string()), "{w}");
+            assert!(w.contains("dev base config set"), "{w}");
+        }
+    }
+
+    #[test]
+    fn a_bad_fallback_value_warns_and_turns_the_fallback_off() {
+        for bad in [r#""true""#, "1", "null"] {
+            let (_dir, home) =
+                dev_home_with_base_config(Some(&format!(r#"{{"secrets":{{"fallback":{bad}}}}}"#)));
+            let (settings, warnings) = secret_settings_in(&home);
+            assert!(!settings.fallback, "{bad}");
+            assert_eq!(warnings.len(), 1, "{bad}: {warnings:?}");
+            assert!(warnings[0].contains("secrets.fallback"), "{}", warnings[0]);
+        }
     }
 }

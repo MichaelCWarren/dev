@@ -181,13 +181,19 @@ fn classify_status(code: Option<i32>) -> KeychainStatus {
 /// password: 0x6C696E65310A6C696E6532  "line1\012line2"
 /// ```
 ///
+/// An empty value prints as the prefix alone, `password: ` then a newline
+/// (probed with `od -c` on macOS 27.0, 2026-12-07).
+///
 /// `Err` is a per-key reason, never a `DevError`: typing it this way makes it
 /// impossible to `?` a single unreadable item into a whole-batch failure.
-fn password_from_stderr(stderr: &str, service: &str) -> Result<SecretValue, String> {
+pub(crate) fn password_from_stderr(stderr: &str, service: &str) -> Result<SecretValue, String> {
     let line = stderr
         .lines()
         .find_map(|line| line.strip_prefix(PASSWORD_PREFIX))
         .ok_or_else(|| unparseable_reason(service))?;
+    if line.is_empty() {
+        return Ok(SecretValue::new(""));
+    }
     match line.strip_prefix("0x") {
         Some(rest) => {
             let digits = rest.split(' ').next().unwrap_or_default();
@@ -296,7 +302,7 @@ struct SecurityOutput {
 struct SecurityCommand;
 
 #[cfg(target_os = "macos")]
-const SECURITY_BIN: &str = "/usr/bin/security";
+pub(crate) const SECURITY_BIN: &str = "/usr/bin/security";
 
 #[cfg(target_os = "macos")]
 impl SecurityRunner for SecurityCommand {
@@ -513,6 +519,12 @@ mod tests {
     #[test]
     fn plain_form_keeps_an_empty_value() {
         let value = password_from_stderr("password: \"\"\n", SERVICE).unwrap();
+        assert_eq!(value.expose(), "");
+    }
+
+    #[test]
+    fn a_bare_prefix_is_an_empty_value() {
+        let value = password_from_stderr("password: \n", SERVICE).unwrap();
         assert_eq!(value.expose(), "");
     }
 

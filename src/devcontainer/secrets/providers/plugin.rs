@@ -65,7 +65,7 @@
 //! and session tokens all have to reach it. So a plugin on `PATH` runs with
 //! whatever ambient credentials the user has. `postCreateCommand` already runs
 //! arbitrary shell out of the same config, so this adds no trust that was not
-//! there. Nothing here caches: the same refs are resolved again at exec time.
+//! there. Plugins are never saved to or read from the fallback; only `op` is.
 
 use crate::devcontainer::secrets::provider::PluginBinary;
 use crate::devcontainer::secrets::{ResolvedBatch, SecretProvider, SecretRef, SecretValue};

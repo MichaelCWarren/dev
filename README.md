@@ -110,7 +110,7 @@ dev status              # container state (add --json for machine-readable)
 dev down                # stop (add --remove to delete the container)
 ```
 
-`dev status` also reports the runtime section: the socket and daemon behind it, what a container on it can reach on the host, and five live checks against the running container (host alias, SSH agent, docker-in-docker, cmux relay, ssh server). `--json` returns `{"containers": [...], "runtime": {...}}` — a breaking change from the bare array `dev status --json` used to return.
+`dev status` also reports the runtime section: the socket and daemon behind it, what a container on it can reach on the host, and, against the running container, a `secrets` row (which keys the last `dev up` took from the `op` fallback) plus five live checks (host alias, SSH agent, docker-in-docker, cmux relay, ssh server), with `secrets` listed first. `--json` returns `{"containers": [...], "runtime": {...}}` — a breaking change from the bare array `dev status --json` used to return.
 
 ## Attaching VS Code to the running container
 
@@ -172,6 +172,8 @@ If no base config exists, the layer is skipped. Pass `--no-base` to `dev up`/`de
 `defaultRuntime` is a `dev` preference stored in this same base config file, not a separate runtime config. It accepts `docker`, `podman`, or `apple` and applies to every command that selects a container runtime (`up`, `build`, `shell`, `exec`, `status`, `down`, `forward`, `open`, and recipe-project `config`). Removing it leaves no stale state and restores the same automatic runtime selection used by a fresh install. `--no-base` skips base devcontainer settings for `up` and `build`; it does not disable `defaultRuntime`, because runtime selection happens before the effective devcontainer config is loaded.
 
 `sshAgent.allowRelay` is a third base-scope-only preference: it permits a project to ask for the SSH agent relay, and nothing else grants that. See [SSH agent relay](#ssh-agent-relay-sshagentallowrelay--sshagentrelay). Like `defaultRuntime`, it is a `dev` preference rather than devcontainer content, so `--no-base` does not withdraw it.
+
+`secrets.fallback` and `secrets.opTimeoutSeconds` are base-scope-only preferences for the `op` secret fallback: `secrets.fallback` (default off; `dev base config set secrets.fallback true` turns it on) lets `dev` save `op` values and use the last saved one when `op` fails, and `secrets.opTimeoutSeconds` (default 30) bounds how long `op` may run. The saved values are encrypted, but the password file sits beside them, so the protection is about that of a 0600 file. See [secrets](docs/secrets.md#when-a-provider-is-down-the-fallback).
 
 `dockerSocket` is the same kind of base-scope-only preference: it pins the exact docker-API socket `dev` connects to (Docker Desktop, OrbStack, Colima and plain Engine all connect as `docker`; see [Container runtimes](#container-runtimes)), skipping the candidate walk entirely. It must be an absolute path — no `~` expansion — and a pin that does not exist is reported as a failure rather than falling back to the defaults, so a stale pin never silently resolves to the wrong daemon. `dev config set dockerSocket` in a project (rather than `dev base config set`) is refused the same way a non-base `defaultRuntime` is.
 
