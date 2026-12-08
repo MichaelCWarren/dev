@@ -1488,17 +1488,13 @@ mod tests {
         let (home, _lock) = reclaim_first_slot(root.path());
         assert_eq!(home, slots.join("slot-0"), "a released slot is reused");
         assert!(!home.join("kept").exists(), "and emptied");
-        let dirs = std::fs::read_dir(&slots)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .count();
-        assert_eq!(dirs, 2);
     }
 
     /// A child forked by a parallel test holds a copy of every open descriptor
     /// until its exec closes it, and the copy keeps the flock. So a slot just
-    /// released can look held for a moment; give it until the deadline.
+    /// released can look held for a moment; give it until the deadline. An
+    /// attempt in that moment may claim, and create, a higher slot, so reuse
+    /// is judged by the slot this returns, never by counting slot folders.
     fn reclaim_first_slot(root: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
