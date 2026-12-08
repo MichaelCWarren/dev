@@ -87,14 +87,44 @@ pub enum DevError {
 
     #[error(transparent)]
     Bollard(#[from] bollard::errors::Error),
+
+    /// Marks an error raised before the command was started; it prints as the error it wraps.
+    #[error(transparent)]
+    NotStarted(Box<DevError>),
 }
 
 impl DevError {
+    /// Marks `error` as raised before the command started. An already marked error is returned as it is.
+    pub fn not_started(error: impl Into<DevError>) -> DevError {
+        match error.into() {
+            marked @ Self::NotStarted(_) => marked,
+            other => Self::NotStarted(Box::new(other)),
+        }
+    }
+
+    pub fn never_started(&self) -> bool {
+        matches!(self, Self::NotStarted(_))
+    }
+
+    /// Whether `result` may have come from a command that started: any `Ok`,
+    /// and any error not marked [`Self::not_started`].
+    pub fn may_have_started<T>(result: &Result<T, DevError>) -> bool {
+        !matches!(result, Err(e) if e.never_started())
+    }
+
+    pub fn without_start_mark(&self) -> &DevError {
+        match self {
+            Self::NotStarted(inner) => inner,
+            other => other,
+        }
+    }
+
     /// What kind of error this is, built only from the variant, an I/O kind or
     /// an HTTP status, never from message text, which can quote whatever the
     /// failing call read (a container's env, for one).
     pub fn content_free_class(&self) -> String {
         match self {
+            Self::NotStarted(inner) => inner.content_free_class(),
             Self::Bollard(e) => bollard_class(e),
             Self::Io(e) => format!("Io ({:?})", e.kind()),
             Self::NoConfig(_) => "NoConfig".into(),
@@ -249,5 +279,47 @@ mod tests {
             err.to_string(),
             "Secret provider `op` failed: the 1Password CLI is not signed in; run `op signin`"
         );
+    }
+
+    #[test]
+    fn a_not_started_error_prints_as_the_error_it_wraps() {
+        let inner = || {
+            DevError::Bollard(bollard::errors::Error::IOError {
+                err: std::io::Error::new(std::io::ErrorKind::BrokenPipe, SENTINEL),
+            })
+        };
+        let marked = DevError::not_started(inner());
+        let bare = inner();
+
+        assert_eq!(marked.to_string(), bare.to_string());
+        assert_eq!(
+            format!("{:?}", anyhow::Error::from(marked)),
+            format!("{:?}", anyhow::Error::from(bare))
+        );
+        assert_eq!(
+            DevError::not_started(inner()).content_free_class(),
+            inner().content_free_class()
+        );
+    }
+
+    #[test]
+    fn the_start_mark_is_set_once_and_peels_to_its_cause() {
+        let bare = || DevError::Runtime("refused".into());
+
+        assert!(DevError::not_started(bare()).never_started());
+        assert!(!bare().never_started());
+        let twice = DevError::not_started(DevError::not_started(bare()));
+        assert!(matches!(twice.without_start_mark(), DevError::Runtime(_)));
+    }
+
+    #[test]
+    fn only_a_marked_error_rules_out_a_start() {
+        let bare = || DevError::Runtime("refused".into());
+
+        assert!(DevError::may_have_started(&Ok::<_, DevError>(0)));
+        assert!(DevError::may_have_started(&Err::<i32, _>(bare())));
+        assert!(!DevError::may_have_started(&Err::<i32, _>(
+            DevError::not_started(bare())
+        )));
     }
 }

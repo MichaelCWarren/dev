@@ -20,7 +20,7 @@ use crate::runtime::terminal_relay::{
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-    ExecResult, ImageInfo, ImageMetadata, PipedStdio, env_assignments,
+    ExecResult, ImageInfo, ImageMetadata, PipedStdio, UnrecordedRun, env_assignments,
 };
 
 /// The raw stream half of a started exec, as bollard hands it back.
@@ -273,7 +273,7 @@ fn has_dir_component(path: &Path, component: &str) -> bool {
 /// the `exec: "<argv0>": …` clause that names the executable it tried.
 fn reports_missing_command(error: &DevError) -> bool {
     let DevError::Bollard(bollard::errors::Error::DockerResponseServerError { message, .. }) =
-        error
+        error.without_start_mark()
     else {
         return false;
     };
@@ -284,6 +284,19 @@ fn reports_missing_command(error: &DevError) -> bool {
     message
         .split_once("exec: ")
         .is_some_and(|(_, named)| named.contains("no such file or directory"))
+}
+
+/// A start the daemon answered with a refusal never started the process. A transport error
+/// leaves that unknown, so it stays unmarked and the run is released.
+fn start_refusal(error: bollard::errors::Error) -> DevError {
+    if matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError { .. }
+    ) {
+        DevError::not_started(error)
+    } else {
+        error.into()
+    }
 }
 
 /// How long an interactive exec's status is waited for once its streams close.
@@ -995,17 +1008,22 @@ impl BollardRuntime {
                 id,
                 Self::create_exec_options(cmd, user, workdir, env, streams),
             )
-            .await?;
+            .await
+            .map_err(DevError::not_started)?;
 
         // Put the local terminal into raw mode so keystrokes (tab, arrows,
         // ctrl-sequences) are forwarded to the container unprocessed.
-        let _raw_guard = RawModeGuard::enter()?;
+        let _raw_guard = RawModeGuard::enter().map_err(DevError::not_started)?;
 
         // A detached exec has no terminal to attach; `attached_streams`
         // returning early here (rather than falling through to
         // `recorded_exec_status`) drops the guard and restores the terminal
         // instead of reporting a status for a session that never had one.
-        let start = self.client.start_exec(&exec.id, None).await?;
+        let start = self
+            .client
+            .start_exec(&exec.id, None)
+            .await
+            .map_err(start_refusal)?;
         let (output, input) = Self::attached_streams(start)?;
         let peer = DockerSessionPeer {
             bollard: self,
@@ -1198,7 +1216,7 @@ impl BollardRuntime {
             stdin,
             mut stdout,
             mut stderr,
-            kill_on_output_failure: _,
+            unrecorded: _,
         } = stdio;
         let streams = ExecStreams {
             attach_stdin: stdin.is_some(),
@@ -1212,8 +1230,13 @@ impl BollardRuntime {
                 id,
                 Self::create_exec_options(cmd, user, workdir, env, streams),
             )
-            .await?;
-        let start = self.client.start_exec(&exec.id, None).await?;
+            .await
+            .map_err(DevError::not_started)?;
+        let start = self
+            .client
+            .start_exec(&exec.id, None)
+            .await
+            .map_err(start_refusal)?;
         let (output, input) = Self::attached_streams(start)?;
 
         let pump = stdin.map(|stdin| tokio::spawn(forward_stdin(stdin, input)));
@@ -1411,8 +1434,11 @@ impl ContainerRuntime for BollardRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
-        stdio: PipedStdio,
+        mut stdio: PipedStdio,
     ) -> BoxFut<'_, i32> {
+        // Docker cannot stop the run, so it lets go at once and exec does not
+        // wait on a stop nobody will make.
+        drop(stdio.unrecorded.take());
         let id = id.to_string();
         let cmd = cmd.to_vec();
         let user = user.map(str::to_string);
@@ -1514,6 +1540,7 @@ impl ContainerRuntime for BollardRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
+        _unrecorded: Option<UnrecordedRun>,
     ) -> BoxFut<'_, i32> {
         self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Raw)
     }
@@ -1690,8 +1717,10 @@ impl ContainerRuntime for DockerRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
+        unrecorded: Option<UnrecordedRun>,
     ) -> BoxFut<'_, i32> {
-        self.0.exec_interactive_raw(id, cmd, user, workdir, env)
+        self.0
+            .exec_interactive_raw(id, cmd, user, workdir, env, unrecorded)
     }
 
     fn inspect_container(&self, id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -2383,6 +2412,37 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn a_piped_exec_refused_at_create_never_started() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            refuse_create: Some("container c1 is not running"),
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+
+        let (result, _, _) = run_piped(&runtime, None, None, None).await;
+
+        let err = result.expect_err("the create was refused");
+        assert!(err.never_started(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_piped_exec_refused_at_start_never_started_and_still_names_a_missing_command() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            refuse_start: Some(
+                r#"OCI runtime exec failed: exec failed: unable to start container process: exec: "/bin/sh": stat /bin/sh: no such file or directory"#,
+            ),
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+
+        let (result, _, _) = run_piped(&runtime, None, None, None).await;
+
+        let err = result.expect_err("the start was refused");
+        assert!(err.never_started(), "{err:?}");
+        assert!(runtime.exec_reports_missing_command(&err), "{err:?}");
+    }
+
     fn docker_over(daemon: &ScriptedExecDaemon) -> DockerRuntime {
         DockerRuntime(
             BollardRuntime::connect_to_socket(&daemon.socket())
@@ -2484,6 +2544,29 @@ mod tests {
         assert_eq!(result.unwrap(), 3);
     }
 
+    /// Docker cannot stop a run, so it lets go of an unrecorded one at once,
+    /// and exec's stop request finds nobody to wait on.
+    #[tokio::test]
+    async fn a_piped_exec_lets_go_of_an_unrecorded_run_at_once() {
+        let daemon = ScriptedExecDaemon::start(ExecScript {
+            never_exits: true,
+            ..ExecScript::default()
+        });
+        let runtime = docker_over(&daemon);
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+        let stdio = PipedStdio {
+            stdin: None,
+            stdout: Box::new(tokio::io::sink()),
+            stderr: Box::new(tokio::io::sink()),
+            unrecorded: Some(run),
+        };
+        let cmd = vec!["sleep".to_string()];
+        let mut exec = runtime.exec_piped("c1", &cmd, None, None, &[], stdio);
+
+        assert!(futures_util::poll!(&mut exec).is_pending());
+        assert!(!control.request_stop(libc::SIGTERM));
+    }
+
     /// `dev exec -- yes | head -1`: the reader going away ends the exec at
     /// once, as the error `dev exec` ends on as SIGPIPE would, even though the
     /// process itself would run forever.
@@ -2501,7 +2584,7 @@ mod tests {
             stdin: None,
             stdout,
             stderr: Box::new(tokio::io::sink()),
-            kill_on_output_failure: false,
+            unrecorded: None,
         };
         let cmd = vec!["yes".to_string()];
 
@@ -2536,7 +2619,7 @@ mod tests {
             stdin: None,
             stdout,
             stderr,
-            kill_on_output_failure: false,
+            unrecorded: None,
         };
         let cmd = vec!["sh".to_string()];
 

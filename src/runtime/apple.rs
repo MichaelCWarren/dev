@@ -14,14 +14,16 @@ use crate::devcontainer::secrets::SecretValue;
 use crate::error::DevError;
 use crate::runtime::paste_bridge;
 use crate::runtime::piped::{forward_stdin, write_host_stdout};
+use crate::runtime::stop::stop_signal_for;
 use crate::runtime::terminal_relay::{
     HostTerminal, KeyHandling, Pty, RawModeGuard, RelayEnd, SessionPeer, StdinReader, UnitFut,
     drain_remaining_output, relay_terminal,
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-    ExecResult, ImageMetadata, PipedStdio, WorkspaceMount, env_assignments,
+    ExecResult, ImageMetadata, PipedStdio, UnrecordedRun, WorkspaceMount, env_assignments,
 };
+use crate::util::process::watch_signal;
 
 /// What a container's own processes run with.
 ///
@@ -146,20 +148,11 @@ impl AppleRuntime {
         &self,
         id: &str,
         cmd: &[String],
-        user: Option<&str>,
-        workdir: Option<&str>,
-        env: &[(String, SecretValue)],
-        keys: KeyHandling,
+        exec: InteractiveExec,
     ) -> BoxFut<'_, i32> {
         let id = id.to_string();
         let cmd = cmd.to_vec();
-        let user = user.map(|u| u.to_string());
-        let workdir = workdir.map(|d| d.to_string());
-        let env = env_assignments(env);
-        Box::pin(async move {
-            self.exec_interactive_impl(&id, &cmd, user.as_deref(), workdir.as_deref(), &env, keys)
-                .await
-        })
+        Box::pin(async move { self.exec_interactive_impl(&id, &cmd, exec).await })
     }
 
     /// Run a command against the caller's terminal and wait for it to exit.
@@ -167,20 +160,19 @@ impl AppleRuntime {
         &self,
         id: &str,
         cmd: &[String],
-        user: Option<&str>,
-        workdir: Option<&str>,
-        env: &[String],
-        keys: KeyHandling,
+        exec: InteractiveExec,
     ) -> Result<i32, DevError> {
         // Resolved before raw mode: this can warn, and a raw terminal needs
         // CRLF to keep such output from staircasing.
         let defaults = self.container_process_defaults(id).await;
-        let proc_config = exec_process_config(cmd, user, true, &defaults, workdir, env);
+        let user = exec.user.as_deref();
+        let workdir = exec.workdir.as_deref();
+        let proc_config = exec_process_config(cmd, user, true, &defaults, workdir, &exec.env);
 
         // Opened before raw mode too, so an `openpty` failure prints on a
         // cooked terminal.
-        let mut pty = Pty::open()?;
-        let _raw_guard = RawModeGuard::enter()?;
+        let mut pty = Pty::open().map_err(DevError::not_started)?;
+        let _raw_guard = RawModeGuard::enter().map_err(DevError::not_started)?;
         let process_id = next_process_id("exec-interactive");
 
         self.create_terminal_process(id, &process_id, &proc_config, &mut pty)
@@ -191,42 +183,78 @@ impl AppleRuntime {
         let (issued, on_the_wire) = tokio::sync::oneshot::channel();
         let exit_wait = self.client.wait_process_issuing(id, &process_id, issued);
         tokio::pin!(exit_wait);
-        if let Err(e) = start_with_registered_exit_wait(
-            "exec_interactive",
-            &proc_config.executable,
-            &mut exit_wait,
-            on_the_wire,
-            self.client.start_process(id, &process_id),
-        )
-        .await
-        {
-            let _ = self
-                .client
-                .kill_process(id, &process_id, libc::SIGKILL)
-                .await;
-            return Err(e);
-        }
-
-        let mut stdin = StdinReader::spawn()?;
-        let mut host = HostTerminal::for_process(stdin.chunks())?;
-
-        let exit_code = self
-            .attend_interactive_process(
-                InteractiveTarget {
-                    id,
-                    process_id: &process_id,
-                    user,
-                    defaults: &defaults,
-                },
-                exit_wait,
-                &mut host,
-                pty,
-                keys,
+        let target = InteractiveTarget {
+            id,
+            process_id: &process_id,
+            user,
+            defaults: &defaults,
+            unrecorded: exec.unrecorded,
+        };
+        let mut stdin = None;
+        let mut host = self
+            .start_and_open_terminal(
+                &target,
+                &proc_config,
+                &mut exit_wait,
+                on_the_wire,
+                &mut stdin,
             )
             .await?;
 
         // _raw_guard is dropped here, restoring the terminal.
-        Ok(exit_code)
+        self.attend_interactive_process(target, exit_wait, &mut host, pty, exec.keys)
+            .await
+    }
+
+    /// Start the process and open the caller's terminal to it. `stdin` is the
+    /// caller's slot because the terminal borrows the reader it reads from.
+    async fn start_and_open_terminal<'s, W>(
+        &self,
+        target: &InteractiveTarget<'_>,
+        proc_config: &ProcessConfiguration,
+        exit_wait: &mut std::pin::Pin<&mut W>,
+        on_the_wire: tokio::sync::oneshot::Receiver<()>,
+        stdin: &'s mut Option<StdinReader>,
+    ) -> Result<HostTerminal<'s, tokio::io::Stdout>, DevError>
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let stop = target.process_stop(&self.client);
+        let run = target.unrecorded.as_ref();
+        self.start_attended_process(&stop, run, proc_config, exit_wait, on_the_wire)
+            .await?;
+        let setup = StdinReader::spawn();
+        let reader = stop.on_failed_setup(run, exit_wait.as_mut(), setup).await?;
+        let setup = HostTerminal::for_process(stdin.insert(reader).chunks());
+        stop.on_failed_setup(run, exit_wait.as_mut(), setup).await
+    }
+
+    /// Start the registered process. A failed start of an unrecorded run goes
+    /// straight to SIGKILL with no wait: the process never ran, so a gentler
+    /// signal has nothing to clean up, and the exit wait may already be spent
+    /// and never answer.
+    async fn start_attended_process<W>(
+        &self,
+        stop: &ProcessStop<'_>,
+        unrecorded: Option<&UnrecordedRun>,
+        proc_config: &ProcessConfiguration,
+        exit_wait: &mut std::pin::Pin<&mut W>,
+        on_the_wire: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), DevError>
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let started = start_with_registered_exit_wait(
+            "exec_interactive",
+            &proc_config.executable,
+            exit_wait,
+            on_the_wire,
+            self.client.start_process(stop.id, stop.process_id),
+        )
+        .await;
+        let Err(e) = started else { return Ok(()) };
+        stop.abandon(unrecorded, Abandoned::NeverStarted).await;
+        Err(DevError::not_started(e))
     }
 
     /// Hand the pty's slave to the daemon as both the terminal's stdin and
@@ -250,7 +278,9 @@ impl AppleRuntime {
         self.client
             .create_process(id, process_id, proc_config, slave_fd, slave_fd, None)
             .await
-            .map_err(|e| DevError::Runtime(format!("exec_interactive failed: {e}")))?;
+            .map_err(|e| {
+                DevError::not_started(DevError::Runtime(format!("exec_interactive failed: {e}")))
+            })?;
         drop(slave);
         Ok(())
     }
@@ -263,7 +293,7 @@ impl AppleRuntime {
     /// host SIGINT).
     async fn attend_interactive_process<W>(
         &self,
-        target: InteractiveTarget<'_>,
+        mut target: InteractiveTarget<'_>,
         mut wait: std::pin::Pin<&mut W>,
         host: &mut HostTerminal<'_, tokio::io::Stdout>,
         pty: Pty,
@@ -272,78 +302,127 @@ impl AppleRuntime {
     where
         W: std::future::Future<Output = Result<i32, AppleContainerError>>,
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        let stop = target.process_stop(&self.client);
+        let run = target.unrecorded.as_ref();
+        let watched = SignalPair::watch();
+        let mut signals = stop.on_failed_setup(run, wait.as_mut(), watched).await?;
+        let settled = self
+            .relay_until_settled(&mut target, wait.as_mut(), host, pty, keys, &mut signals)
+            .await;
+        match settled {
+            Settled::Finished(result) => result,
+            Settled::RelayEnded(failure) => {
+                if let Some(e) = failure {
+                    eprint!("\r\nWarning: terminal relay ended: {e}\r\n");
+                }
+                self.stop_attending(&mut target, wait).await
+            }
+        }
+    }
 
-        let watch = |kind: SignalKind, name: &str| {
-            signal(kind).map_err(|e| DevError::Runtime(format!("watch {name}: {e}")))
-        };
-        let mut interrupt = watch(SignalKind::interrupt(), "SIGINT")?;
-        let mut terminate = watch(SignalKind::terminate(), "SIGTERM")?;
+    /// Run the relay and the signal arms until one of them settles the session.
+    ///
+    /// Owns `pty` so that a relay-ends-first exit drops every local handle to
+    /// the pty master (this handle plus the two `pty.master()` clones the relay
+    /// holds) before the caller's `stop_attending` grace starts. The master fd
+    /// is reference counted, so dropping only one holder would leave it open
+    /// and give the guest neither EOF nor a hangup. The SIGTERM and unrecorded
+    /// stop arms run their grace while the pty is still open.
+    async fn relay_until_settled<W>(
+        &self,
+        target: &mut InteractiveTarget<'_>,
+        mut wait: std::pin::Pin<&mut W>,
+        host: &mut HostTerminal<'_, tokio::io::Stdout>,
+        pty: Pty,
+        keys: KeyHandling,
+        signals: &mut SignalPair,
+    ) -> Settled
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let (id, process_id) = (target.id, target.process_id);
+        let peer = target.peer(&self.client, &pty);
+        // `relay_terminal` sends the initial resize itself and owns the
+        // pty's input side, so no separate resize call is needed here.
+        let relay = relay_terminal(host, pty.master(), pty.master(), &peer, keys);
+        tokio::pin!(relay);
 
-        // `pty`, `peer` and `relay` live in this block so a relay-ends-first
-        // exit drops every local handle to the pty master — this struct's own
-        // handle plus the two `pty.master()` clones `relay` holds — before
-        // `stop_attending`'s grace period starts. The master fd is reference
-        // counted, so dropping only one holder would leave it open and give
-        // the guest process neither EOF nor a hangup on the pty it still
-        // thinks it owns.
-        {
-            let pty = pty;
-            let peer = AppleSessionPeer {
-                client: &self.client,
-                container: target.id,
-                process_id: target.process_id,
-                pty: &pty,
-                user: target.user,
-                defaults: target.defaults,
-            };
-            // `relay_terminal` sends the initial resize itself and owns the
-            // pty's input side, so no separate resize call is needed here.
-            let relay = relay_terminal(host, pty.master(), pty.master(), &peer, keys);
-            tokio::pin!(relay);
-
-            loop {
-                tokio::select! {
-                    exited = &mut wait => {
-                        // The shell wrote its last line and exited in the same
-                        // poll the relay would have read it in; that output
-                        // must not be dropped along with the pty this block
-                        // is about to close out.
-                        drain_remaining_output(&mut pty.master()).await;
-                        return exited.map_err(|e| {
-                            DevError::Runtime(format!("exec_interactive wait failed: {e}"))
-                        });
+        loop {
+            tokio::select! {
+                exited = &mut wait => {
+                    // The shell wrote its last line and exited in the same
+                    // poll the relay would have read it in; that output
+                    // must not be dropped along with the pty.
+                    drain_remaining_output(&mut pty.master()).await;
+                    return Settled::Finished(self.exit_of(target, exited).await);
+                }
+                // The process either already exited (the wait answers at
+                // once) or has lost its terminal.
+                relay_result = &mut relay => match relay_ended(relay_result, keys) {
+                    RelayEnded::EndNow(failed) => {
+                        let signal = stop_signal_for(&failed);
+                        return self.stopped(target, signal, wait.as_mut(), failed).await;
                     }
-                    // The process either already exited (the wait answers at
-                    // once) or has lost its terminal.
-                    relay_result = &mut relay => match relay_ended(relay_result, keys) {
-                        RelayEnded::OutputClosed(closed) => return Err(closed),
-                        RelayEnded::AwaitExit(failure) => {
-                            if let Some(e) = failure {
-                                eprint!("\r\nWarning: terminal relay ended: {e}\r\n");
-                            }
-                            break;
-                        }
-                    },
-                    _ = interrupt.recv() => self.forward_signal(target.id, target.process_id, libc::SIGINT).await,
-                    // A SIGTERM aimed at `dev` must also end `dev`.
-                    _ = terminate.recv() => {
-                        self.forward_signal(target.id, target.process_id, libc::SIGTERM)
-                            .await;
-                        return self
-                            .stop_attending(target.id, target.process_id, wait)
-                            .await;
-                    }
+                    RelayEnded::AwaitExit(failure) => return Settled::RelayEnded(failure),
+                },
+                signal = requested_stop(target.unrecorded.as_mut()) => {
+                    let failed = stopped_by_signal("exec_interactive", signal);
+                    return self.stopped(target, signal, wait.as_mut(), failed).await;
+                }
+                // Off when unrecorded: exec stops the run, under a bound this grace outlasts.
+                _ = signals.interrupt.recv(), if target.unrecorded.is_none() => self.forward_signal(id, process_id, libc::SIGINT).await,
+                // A SIGTERM aimed at `dev` must also end `dev`.
+                _ = signals.terminate.recv(), if target.unrecorded.is_none() => {
+                    return self.terminated(target, wait).await;
                 }
             }
         }
-
-        self.stop_attending(target.id, target.process_id, wait)
-            .await
     }
 
-    /// How long a signalled process has to exit before this stops waiting.
-    const TERMINATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Forward SIGTERM, then wait out the grace with the pty still open.
+    async fn terminated<W>(
+        &self,
+        target: &mut InteractiveTarget<'_>,
+        wait: std::pin::Pin<&mut W>,
+    ) -> Settled
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        self.forward_signal(target.id, target.process_id, libc::SIGTERM)
+            .await;
+        Settled::Finished(self.stop_attending(target, wait).await)
+    }
+
+    /// [`ProcessStop::interactive_exit`] for `target`.
+    async fn exit_of(
+        &self,
+        target: &InteractiveTarget<'_>,
+        exited: Result<i32, AppleContainerError>,
+    ) -> Result<i32, DevError> {
+        let run = target.unrecorded.as_ref();
+        let stop = target.process_stop(&self.client);
+        stop.interactive_exit(run, exited).await
+    }
+
+    /// Stop the run if it is unrecorded (a recorded run is hung up by exec),
+    /// then settle the session on `failed`.
+    async fn stopped<W>(
+        &self,
+        target: &InteractiveTarget<'_>,
+        signal: i32,
+        wait: std::pin::Pin<&mut W>,
+        failed: DevError,
+    ) -> Settled
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let run = target.unrecorded.as_ref();
+        target
+            .process_stop(&self.client)
+            .stop(run, signal, Some(wait))
+            .await;
+        Settled::Finished(Err(failed))
+    }
 
     /// Wait out a terminated process, then give up on it and return.
     ///
@@ -351,24 +430,26 @@ impl AppleRuntime {
     /// that ignores the signal (bash does) would otherwise leave the CLI
     /// killable only with SIGKILL, which skips `RawModeGuard`'s restore and
     /// leaves the user's terminal in raw mode. A supervisor or script stopping
-    /// `dev shell` would simply hang.
+    /// `dev shell` would simply hang. An unrecorded run still holds its stop
+    /// contract here; see [`ProcessStop::unrecorded_grace`].
     async fn stop_attending<W>(
         &self,
-        id: &str,
-        process_id: &str,
+        target: &mut InteractiveTarget<'_>,
         wait: std::pin::Pin<&mut W>,
     ) -> Result<i32, DevError>
     where
         W: std::future::Future<Output = Result<i32, AppleContainerError>>,
     {
-        match tokio::time::timeout(Self::TERMINATION_GRACE, wait).await {
-            Ok(exited) => {
-                exited.map_err(|e| DevError::Runtime(format!("exec_interactive wait failed: {e}")))
-            }
+        let stop = target.process_stop(&self.client);
+        if let Some(run) = target.unrecorded.as_mut() {
+            return stop.unrecorded_grace(run, wait).await;
+        }
+        match tokio::time::timeout(TERMINATION_GRACE, wait).await {
+            Ok(exited) => interactive_exit(exited),
             Err(_) => {
+                let (id, process_id) = (target.id, target.process_id);
                 self.forward_signal(id, process_id, libc::SIGKILL).await;
-                // The shell conventionally reports a signalled child this way.
-                Ok(128 + libc::SIGTERM)
+                Ok(KILLED_AFTER_THE_GRACE)
             }
         }
     }
@@ -405,23 +486,57 @@ impl AppleRuntime {
 /// is seen to exit.
 #[derive(Debug)]
 enum RelayEnded {
-    /// `dev exec -t`'s host stdout closed. Returned at once, with the process
-    /// left running for the caller to hang up through its recorded session,
-    /// so the session's own traps run.
-    OutputClosed(DevError),
+    /// A `dev exec -t` relay failed. Returned at once, with a recorded run
+    /// left for the caller to hang up through its session, so the session's
+    /// own traps run.
+    EndNow(DevError),
     /// Wait for the process's own status, warning about the failure first if
-    /// there was one. `dev shell` always ends this way.
+    /// there was one. `dev shell` and a clean relay end go this way.
     AwaitExit(Option<DevError>),
 }
 
 fn relay_ended(relay_result: Result<RelayEnd, DevError>, keys: KeyHandling) -> RelayEnded {
     match (relay_result, keys) {
-        (Err(closed @ DevError::HostOutputClosed(_)), KeyHandling::Raw) => {
-            RelayEnded::OutputClosed(closed)
-        }
+        (Err(e), KeyHandling::Raw) => RelayEnded::EndNow(e),
         (Err(e), _) => RelayEnded::AwaitExit(Some(e)),
         (Ok(_), _) => RelayEnded::AwaitExit(None),
     }
+}
+
+/// How `relay_until_settled` ended.
+enum Settled {
+    /// The result is final: the process exited, or a stop or SIGTERM arm
+    /// already ran its course.
+    Finished(Result<i32, DevError>),
+    /// The relay ended first; the caller waits for the exit once the pty is gone.
+    RelayEnded(Option<DevError>),
+}
+
+/// The host's SIGINT and SIGTERM, watched before anything is relayed.
+struct SignalPair {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl SignalPair {
+    fn watch() -> Result<Self, DevError> {
+        use tokio::signal::unix::SignalKind;
+
+        Ok(Self {
+            interrupt: watch_signal(SignalKind::interrupt(), "SIGINT")
+                .map_err(DevError::Runtime)?,
+            terminate: watch_signal(SignalKind::terminate(), "SIGTERM")
+                .map_err(DevError::Runtime)?,
+        })
+    }
+}
+
+fn stopped_by_signal(what: &str, signal: i32) -> DevError {
+    DevError::Runtime(format!("{what} stopped by signal {signal}"))
+}
+
+fn interactive_exit(exited: Result<i32, AppleContainerError>) -> Result<i32, DevError> {
+    exited.map_err(|e| DevError::Runtime(format!("exec_interactive wait failed: {e}")))
 }
 
 /// The [`SessionPeer`] a `dev shell` exec binds `relay_terminal` to: resize
@@ -430,16 +545,6 @@ fn relay_ended(relay_result: Result<RelayEnd, DevError>, keys: KeyHandling) -> R
 /// exec running as the session user.
 ///
 /// Holds only borrows, because `AppleContainerClient` is not `Clone`.
-/// Which process an interactive session is attending, and what its peer needs
-/// to reach it. Bundled because these four travel together into
-/// `AppleSessionPeer`, which cannot be built before the pty it borrows.
-struct InteractiveTarget<'a> {
-    id: &'a str,
-    process_id: &'a str,
-    user: Option<&'a str>,
-    defaults: &'a ProcessDefaults,
-}
-
 struct AppleSessionPeer<'a> {
     client: &'a AppleContainerClient,
     container: &'a str,
@@ -447,6 +552,75 @@ struct AppleSessionPeer<'a> {
     pty: &'a Pty,
     user: Option<&'a str>,
     defaults: &'a ProcessDefaults,
+}
+
+/// Which process an interactive session is attending, and what its peer needs
+/// to reach it. Bundled because these travel together into
+/// `AppleSessionPeer`, which cannot be built before the pty it borrows.
+struct InteractiveTarget<'a> {
+    id: &'a str,
+    process_id: &'a str,
+    user: Option<&'a str>,
+    defaults: &'a ProcessDefaults,
+    unrecorded: Option<UnrecordedRun>,
+}
+
+impl<'a> InteractiveTarget<'a> {
+    /// Borrows nothing from `self`, so `unrecorded` stays free to mutate.
+    fn peer<'p>(&self, client: &'p AppleContainerClient, pty: &'p Pty) -> AppleSessionPeer<'p>
+    where
+        'a: 'p,
+    {
+        AppleSessionPeer {
+            client,
+            container: self.id,
+            process_id: self.process_id,
+            pty,
+            user: self.user,
+            defaults: self.defaults,
+        }
+    }
+
+    /// Stops run inline in the run's own future: the client is not `Clone`,
+    /// so no spawned task or `Drop` impl can reach it.
+    fn process_stop<'p>(&self, client: &'p AppleContainerClient) -> ProcessStop<'p>
+    where
+        'a: 'p,
+    {
+        ProcessStop {
+            daemon: client,
+            id: self.id,
+            process_id: self.process_id,
+            warn: &warn_on_raw_terminal,
+        }
+    }
+}
+
+/// What an interactive exec runs as, and how its terminal is handled.
+struct InteractiveExec {
+    user: Option<String>,
+    workdir: Option<String>,
+    env: Vec<String>,
+    keys: KeyHandling,
+    unrecorded: Option<UnrecordedRun>,
+}
+
+impl InteractiveExec {
+    fn new(
+        user: Option<&str>,
+        workdir: Option<&str>,
+        env: &[(String, SecretValue)],
+        keys: KeyHandling,
+        unrecorded: Option<UnrecordedRun>,
+    ) -> Self {
+        Self {
+            user: user.map(str::to_string),
+            workdir: workdir.map(str::to_string),
+            env: env_assignments(env),
+            keys,
+            unrecorded,
+        }
+    }
 }
 
 impl SessionPeer for AppleSessionPeer<'_> {
@@ -1084,7 +1258,7 @@ async fn run_captured_process_with_input(
         what: "exec",
         id_prefix: "exec",
     };
-    let (exit_code, output) = run_process(daemon, id, proc_config, exec, |ends| {
+    let (exit_code, output) = run_process(daemon, id, proc_config, exec, None, |ends| {
         ready_output_readers(ends, stdin_payload)
     })
     .await?;
@@ -1105,17 +1279,21 @@ async fn run_piped_process(
     daemon: &dyn ExecDaemon,
     id: &str,
     proc_config: &ProcessConfiguration,
-    stdio: PipedStdio,
+    mut stdio: PipedStdio,
 ) -> Result<i32, DevError> {
     let exec = ExecLabels {
         what: "piped exec",
         id_prefix: "exec-piped",
     };
-    let (exit_code, tasks) = run_process(daemon, id, proc_config, exec, |ends| {
-        PipedTasks::spawn(stdio, ends)
-    })
-    .await?;
-    tasks.finished().await?;
+    let mut unrecorded = stdio.unrecorded.take();
+    let (exit_code, tasks) =
+        run_process(daemon, id, proc_config, exec, unrecorded.as_mut(), |ends| {
+            PipedTasks::spawn(stdio, ends)
+        })
+        .await?;
+    // Held, confirmed, through the drain, so a signal after the exit waits
+    // STOP_GRACE for the trailing output before the relays are let go.
+    tasks.drained(unrecorded.as_mut()).await?;
     Ok(exit_code)
 }
 
@@ -1156,9 +1334,6 @@ trait ExecPumps {
     /// a reader that went away included, which ends the wait for the process
     /// before it exits. Never resolves for pumps that only capture.
     fn output_failed(&mut self) -> impl std::future::Future<Output = DevError> + Send;
-
-    /// See [`PipedStdio::kill_on_output_failure`].
-    fn kill_on_output_failure(&self) -> bool;
 }
 
 /// Create, start, and wait for one process, with `start_pumps` wiring its
@@ -1169,15 +1344,24 @@ async fn run_process<P: ExecPumps>(
     id: &str,
     proc_config: &ProcessConfiguration,
     exec: ExecLabels,
+    unrecorded: Option<&mut UnrecordedRun>,
     start_pumps: impl FnOnce(HostPipeEnds) -> Result<P, DevError>,
 ) -> Result<(i32, P), DevError> {
-    let (process_id, ends) = create_process_with_pipes(daemon, id, proc_config, &exec).await?;
-    let mut pumps = start_pumps(ends)?;
+    let (process_id, ends) = create_process_with_pipes(daemon, id, proc_config, &exec)
+        .await
+        .map_err(DevError::not_started)?;
+    let pumps = start_pumps(ends).map_err(DevError::not_started)?;
 
     let (issued, on_the_wire) = tokio::sync::oneshot::channel();
     let exit_wait = daemon.wait_process(id, &process_id, issued);
     tokio::pin!(exit_wait);
     let start = daemon.start_process(id, &process_id);
+    let stop = ProcessStop {
+        daemon,
+        id,
+        process_id: &process_id,
+        warn: &warn_on_stderr,
+    };
     if let Err(e) = start_with_registered_exit_wait(
         exec.what,
         &proc_config.executable,
@@ -1187,44 +1371,234 @@ async fn run_process<P: ExecPumps>(
     )
     .await
     {
-        abandon_process(daemon, id, &process_id, pumps.released()).await;
-        return Err(e);
+        stop.or_abandon(unrecorded.as_deref(), Abandoned::NeverStarted, pumps)
+            .await;
+        return Err(DevError::not_started(e));
     }
-
-    // Biased so a process that has exited is finished the usual way, which
-    // still reports a reader that went away while it was drained.
-    let exited = tokio::select! {
-        biased;
-        exited = &mut exit_wait => exited,
-        failed = pumps.output_failed() => {
-            let_go_after_output_failure(daemon, id, &process_id, pumps).await;
-            return Err(failed);
-        }
-    };
-    match exited {
-        Ok(code) => Ok((code, pumps)),
-        Err(e) => {
-            abandon_process(daemon, id, &process_id, pumps.released()).await;
-            Err(DevError::Runtime(format!("{} wait failed: {e}", exec.what)))
-        }
-    }
+    stop.wait_for_exit(exit_wait, pumps, unrecorded, exec.what)
+        .await
 }
 
-/// Let go of a process whose output could no longer be relayed.
-///
-/// Not killed by default: the caller hangs up the session it recorded, which
-/// lets the session's own traps run. A kill would skip them. A caller that
-/// recorded nothing has nothing to hang up, so its process is killed instead
-/// of left running.
-async fn let_go_after_output_failure<P: ExecPumps>(
-    daemon: &dyn ExecDaemon,
-    id: &str,
-    process_id: &str,
-    pumps: P,
-) {
-    if pumps.kill_on_output_failure() {
-        abandon_process(daemon, id, process_id, pumps.released()).await;
-    } else {
+/// One started process and the daemon that runs it, and the one policy for
+/// stopping it before its exit, for the interactive and the piped paths.
+struct ProcessStop<'a> {
+    daemon: &'a dyn ExecDaemon,
+    id: &'a str,
+    process_id: &'a str,
+    /// Where a stop's warnings are printed.
+    warn: &'a (dyn Fn(Vec<String>) + Sync),
+}
+
+impl ProcessStop<'_> {
+    /// Stop the process with `signal` if the run is unrecorded, and report it.
+    /// Returns whether the exit was seen.
+    ///
+    /// A recorded run is never signalled here: the caller hangs up the session
+    /// it recorded, which lets the session's own traps run. A kill would skip
+    /// them.
+    async fn stop<W>(
+        &self,
+        unrecorded: Option<&UnrecordedRun>,
+        signal: i32,
+        exit_wait: Option<std::pin::Pin<&mut W>>,
+    ) -> bool
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let Some(run) = unrecorded else { return false };
+        let outcome = self.stop_process(signal, exit_wait).await;
+        let exit_seen = outcome.exit_seen;
+        report_stop(outcome, run, self.warn);
+        exit_seen
+    }
+
+    /// The endings with no usable exit wait: an unrecorded run is stopped as
+    /// `abandoned` calls for and never confirmed, anything else keeps the
+    /// single unbounded SIGKILL. The exit wait is already registered with the
+    /// daemon, so the kill is what has that wait answered rather than left
+    /// outstanding. A refused kill of a process that never started is
+    /// expected and not reported; every other failure is.
+    async fn abandon(&self, unrecorded: Option<&UnrecordedRun>, abandoned: Abandoned) {
+        let warnings = match (unrecorded, abandoned) {
+            (Some(_), Abandoned::NeverStarted) => self.kill_bounded().await.warnings,
+            (Some(_), Abandoned::WaitFailed) => {
+                let stopped = self.stop_process(libc::SIGTERM, no_exit_wait());
+                stopped.await.warnings
+            }
+            (None, _) => {
+                let refused = self.kill_unbounded().await;
+                let reported = refused.filter(|_| abandoned == Abandoned::WaitFailed);
+                reported.into_iter().collect()
+            }
+        };
+        (self.warn)(warnings);
+    }
+
+    /// One bounded SIGKILL, a refusal of it kept apart in `refused_sends`.
+    async fn kill_bounded(&self) -> StopOutcome {
+        let mut outcome = StopOutcome::default();
+        let (daemon, id, process_id) = (self.daemon, self.id, self.process_id);
+        send_signal_bounded(daemon, id, process_id, libc::SIGKILL, &mut outcome).await;
+        outcome
+    }
+
+    /// [`stop_unrecorded_process`] on this process. Never prints.
+    async fn stop_process<W>(
+        &self,
+        signal: i32,
+        exit_wait: Option<std::pin::Pin<&mut W>>,
+    ) -> StopOutcome
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let (daemon, id, process_id) = (self.daemon, self.id, self.process_id);
+        stop_unrecorded_process(daemon, id, process_id, signal, exit_wait).await
+    }
+
+    /// SIGKILL, unbounded, returning the warning for a refused send.
+    async fn kill_unbounded(&self) -> Option<String> {
+        let killed = self
+            .daemon
+            .kill_process(self.id, self.process_id, libc::SIGKILL)
+            .await;
+        killed.err().map(|e| refused_send(libc::SIGKILL, &e))
+    }
+
+    /// The interactive process's status. A seen exit confirms an unrecorded
+    /// run. A failed exit wait leaves nothing to wait on, so an unrecorded run
+    /// is abandoned as the piped path abandons one. A recorded run is left to
+    /// the session release.
+    async fn interactive_exit(
+        &self,
+        unrecorded: Option<&UnrecordedRun>,
+        exited: Result<i32, AppleContainerError>,
+    ) -> Result<i32, DevError> {
+        match (&exited, unrecorded) {
+            (Ok(_), _) => confirm_exit(unrecorded),
+            (Err(_), Some(_)) => self.abandon(unrecorded, Abandoned::WaitFailed).await,
+            (Err(_), None) => {}
+        }
+        interactive_exit(exited)
+    }
+
+    /// [`TERMINATION_GRACE`] for an unrecorded `-it` run whose relay ended:
+    /// the run is still held, so a stop exec asks for meanwhile is carried
+    /// out, and the kill when the grace runs out is bounded and watches for
+    /// the exit. A kill whose exit is not seen leaves the process possibly
+    /// running, which is `dev` failing, not the command's status.
+    async fn unrecorded_grace<W>(
+        &self,
+        run: &mut UnrecordedRun,
+        mut wait: std::pin::Pin<&mut W>,
+    ) -> Result<i32, DevError>
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        let ended = tokio::select! {
+            ended = tokio::time::timeout(TERMINATION_GRACE, wait.as_mut()) => ended,
+            signal = run.stop_requested() => {
+                self.stop(Some(run), signal, Some(wait)).await;
+                return Err(stopped_by_signal("exec_interactive", signal));
+            }
+        };
+        if let Ok(exited) = ended {
+            return self.interactive_exit(Some(run), exited).await;
+        }
+        if self.stop(Some(run), libc::SIGKILL, Some(wait)).await {
+            return Ok(KILLED_AFTER_THE_GRACE);
+        }
+        Err(DevError::Runtime(
+            "exec_interactive: no exit seen after the kill at the end of the grace".into(),
+        ))
+    }
+
+    /// Pass `setup` through, stopping an unrecorded run first if it failed, so
+    /// an error here does not leave the started process running.
+    async fn on_failed_setup<T, W>(
+        &self,
+        unrecorded: Option<&UnrecordedRun>,
+        exit_wait: std::pin::Pin<&mut W>,
+        setup: Result<T, DevError>,
+    ) -> Result<T, DevError>
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        if setup.is_err() {
+            self.stop(unrecorded, libc::SIGTERM, Some(exit_wait)).await;
+        }
+        setup
+    }
+
+    /// Wait for the started process to exit, stopping it instead when its
+    /// output fails or exec asks for a stop.
+    async fn wait_for_exit<P: ExecPumps, W>(
+        &self,
+        mut exit_wait: std::pin::Pin<&mut W>,
+        mut pumps: P,
+        mut unrecorded: Option<&mut UnrecordedRun>,
+        what: &str,
+    ) -> Result<(i32, P), DevError>
+    where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        // Biased so a process that has exited is finished the usual way, which
+        // still reports a reader that went away while it was drained.
+        let exited = tokio::select! {
+            biased;
+            exited = &mut exit_wait => exited,
+            failed = pumps.output_failed() => {
+                let signal = stop_signal_for(&failed);
+                let wait = Some(exit_wait.as_mut());
+                self.and_release(unrecorded.as_deref(), signal, wait, pumps).await;
+                return Err(failed);
+            }
+            signal = requested_stop(unrecorded.as_deref_mut()) => {
+                let wait = Some(exit_wait.as_mut());
+                self.and_release(unrecorded.as_deref(), signal, wait, pumps).await;
+                return Err(stopped_by_signal(what, signal));
+            }
+        };
+        match exited {
+            Ok(code) => {
+                confirm_exit(unrecorded.as_deref());
+                Ok((code, pumps))
+            }
+            Err(e) => {
+                self.or_abandon(unrecorded.as_deref(), Abandoned::WaitFailed, pumps)
+                    .await;
+                Err(DevError::Runtime(format!("{what} wait failed: {e}")))
+            }
+        }
+    }
+
+    /// [`Self::stop`], then release the pumps of a run that ended before its
+    /// exit. Always releases explicitly: dropping `PipedTasks` would detach
+    /// the relays and leave the stdin pump reading the caller's stdin.
+    async fn and_release<P: ExecPumps, W>(
+        &self,
+        unrecorded: Option<&UnrecordedRun>,
+        signal: i32,
+        exit_wait: Option<std::pin::Pin<&mut W>>,
+        pumps: P,
+    ) where
+        W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+    {
+        self.stop(unrecorded, signal, exit_wait).await;
+        pumps.released().await;
+    }
+
+    /// [`Self::abandon`], then release the pumps. They are cancelled rather
+    /// than waited out: a process the daemon refused to start has no exit to
+    /// close the write ends it dup'd in `create_process`, and a kill closes
+    /// nothing for a process that never ran, so its readers would never reach
+    /// EOF.
+    async fn or_abandon<P: ExecPumps>(
+        &self,
+        unrecorded: Option<&UnrecordedRun>,
+        abandoned: Abandoned,
+        pumps: P,
+    ) {
+        self.abandon(unrecorded, abandoned).await;
         pumps.released().await;
     }
 }
@@ -1276,7 +1650,6 @@ struct PipedTasks {
     stderr: tokio::task::JoinHandle<Result<(), DevError>>,
     /// What the stdout relay failed with, if it failed.
     stdout_failed: tokio::sync::oneshot::Receiver<DevError>,
-    kill_on_output_failure: bool,
 }
 
 impl PipedTasks {
@@ -1285,7 +1658,7 @@ impl PipedTasks {
             stdin,
             stdout,
             stderr,
-            kill_on_output_failure,
+            ..
         } = stdio;
         let stdin = match stdin {
             Some(stdin) => Some(tokio::spawn(forward_stdin(
@@ -1306,7 +1679,6 @@ impl PipedTasks {
             stdout: tokio::spawn(relay_stdout(stdout_read, stdout, failed)),
             stderr: tokio::spawn(relay_output(stderr_read, stderr, HostStream::Stderr)),
             stdout_failed,
-            kill_on_output_failure,
         })
     }
 
@@ -1326,6 +1698,28 @@ impl PipedTasks {
         }
         finish_relay(stdout, "stdout")?;
         finish_relay(stderr, "stderr")?
+    }
+
+    /// [`Self::finished`] for a process whose exit was seen. Its unrecorded
+    /// run has nothing left to signal, so a stop exec asks for gives the drain
+    /// [`STOP_GRACE`] more and then lets it go: a grandchild holding the output
+    /// must not stall exec for the whole release budget.
+    async fn drained(self, unrecorded: Option<&mut UnrecordedRun>) -> Result<(), DevError> {
+        let Some(run) = unrecorded else {
+            return self.finished().await;
+        };
+        let relays = [self.stdout.abort_handle(), self.stderr.abort_handle()];
+        let finished = self.finished();
+        tokio::pin!(finished);
+        tokio::select! {
+            drained = &mut finished => return drained,
+            _ = run.stop_requested() => {}
+        }
+        let drained = tokio::time::timeout(STOP_GRACE, finished).await;
+        drained.unwrap_or_else(|_| {
+            relays.iter().for_each(tokio::task::AbortHandle::abort);
+            Ok(())
+        })
     }
 }
 
@@ -1352,10 +1746,6 @@ impl ExecPumps for PipedTasks {
             // The relay reached EOF, leaving the exit to end the wait.
             Err(_) => std::future::pending().await,
         }
-    }
-
-    fn kill_on_output_failure(&self) -> bool {
-        self.kill_on_output_failure
     }
 }
 
@@ -1455,22 +1845,183 @@ fn ready_output_readers(
     }
 }
 
-/// Give up on a process whose exec failed, releasing what it still holds.
-///
-/// Both halves matter. The exit wait is already registered with the daemon, so
-/// the process is killed to have that wait answered rather than left
-/// outstanding. The output readers are then cancelled rather than waited out:
-/// a process the daemon refused to start has no exit to close the write ends
-/// it dup'd in `create_process`, and a kill closes nothing for a process that
-/// never ran, so those readers would never reach EOF.
-async fn abandon_process(
+/// How long an exit is awaited after a signal.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The bound on each `kill_process` call. Every XPC call is a blocking send, so
+/// a timeout abandons only the future; that is tolerated because the process
+/// exits through `process::exit`.
+const STOP_CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+// A stop is two calls and two waits. It has to finish inside exec's own bound,
+// or exec drops the run mid-stop and loses the warnings and the confirmation.
+const _: () = assert!(
+    2 * (STOP_CALL_BUDGET.as_millis() + STOP_GRACE.as_millis())
+        < crate::session::RELEASE_BUDGET.as_millis()
+);
+
+/// How long an interactive process has to exit, once its relay ended or it
+/// was terminated, before it is killed and given up on.
+const TERMINATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The status reported for a process killed after [`TERMINATION_GRACE`], the
+/// way a shell reports a signalled child.
+const KILLED_AFTER_THE_GRACE: i32 = 128 + libc::SIGTERM;
+
+/// The wait type for a stop that has no exit wait to give.
+type NoExitWait = std::future::Pending<Result<i32, AppleContainerError>>;
+
+fn no_exit_wait<'a>() -> Option<std::pin::Pin<&'a mut NoExitWait>> {
+    None
+}
+
+/// Why a process is given up with no exit wait to watch it go.
+#[derive(Clone, Copy, PartialEq)]
+enum Abandoned {
+    /// Its start failed. It never ran, so it gets SIGKILL at once, and a
+    /// refused kill is expected: cleaning it up is not a stop of a command.
+    NeverStarted,
+    /// Its exit wait failed. It may be running, so it is terminated first and
+    /// whatever goes wrong is reported.
+    WaitFailed,
+}
+
+/// The exit was seen: whatever the run's future still has to do, the process
+/// is gone.
+fn confirm_exit(unrecorded: Option<&UnrecordedRun>) {
+    if let Some(run) = unrecorded {
+        run.confirm_stopped();
+    }
+}
+
+/// What a stop saw. `exit_seen` is true only when the exit wait answered `Ok`;
+/// an accepted SIGKILL alone does not count.
+#[derive(Default)]
+struct StopOutcome {
+    exit_seen: bool,
+    warnings: Vec<String>,
+    /// Kept apart because a seen exit explains them: the process was gone.
+    refused_sends: Vec<String>,
+}
+
+impl StopOutcome {
+    fn settled(mut self) -> Self {
+        if !self.exit_seen {
+            self.warnings.append(&mut self.refused_sends);
+        }
+        self.refused_sends.clear();
+        self
+    }
+}
+
+/// Stop an unrecorded run's process: send `signal`, give it a grace to exit,
+/// then SIGKILL and give it another. Never prints; see [`report_stop`].
+async fn stop_unrecorded_process<W>(
     daemon: &dyn ExecDaemon,
     id: &str,
     process_id: &str,
-    release_tasks: impl std::future::Future<Output = ()>,
+    signal: i32,
+    mut exit_wait: Option<std::pin::Pin<&mut W>>,
+) -> StopOutcome
+where
+    W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+{
+    let mut outcome = StopOutcome::default();
+    send_signal_bounded(daemon, id, process_id, signal, &mut outcome).await;
+    if signal != libc::SIGKILL {
+        if exit_wait.is_none() {
+            tokio::time::sleep(STOP_GRACE).await;
+        } else if await_exit(&mut exit_wait, &mut outcome).await {
+            return outcome.settled();
+        }
+        send_signal_bounded(daemon, id, process_id, libc::SIGKILL, &mut outcome).await;
+    }
+    await_exit(&mut exit_wait, &mut outcome).await;
+    outcome.settled()
+}
+
+async fn send_signal_bounded(
+    daemon: &dyn ExecDaemon,
+    id: &str,
+    process_id: &str,
+    signal: i32,
+    outcome: &mut StopOutcome,
 ) {
-    let _ = daemon.kill_process(id, process_id, libc::SIGKILL).await;
-    release_tasks.await;
+    let sent = tokio::time::timeout(
+        STOP_CALL_BUDGET,
+        daemon.kill_process(id, process_id, signal),
+    )
+    .await;
+    match sent {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => outcome.refused_sends.push(refused_send(signal, &e)),
+        Err(_) => outcome.warnings.push(format!(
+            "Warning: gave up after {}s sending signal {signal}",
+            STOP_CALL_BUDGET.as_secs()
+        )),
+    }
+}
+
+fn refused_send(signal: i32, error: &AppleContainerError) -> String {
+    format!("Warning: could not send signal {signal}: {error}")
+}
+
+/// Wait up to [`STOP_GRACE`] for the exit. An answered wait is spent, so it is
+/// taken out of `exit_wait` and never polled again.
+async fn await_exit<W>(
+    exit_wait: &mut Option<std::pin::Pin<&mut W>>,
+    outcome: &mut StopOutcome,
+) -> bool
+where
+    W: std::future::Future<Output = Result<i32, AppleContainerError>>,
+{
+    let Some(wait) = exit_wait.as_mut() else {
+        return false;
+    };
+    match tokio::time::timeout(STOP_GRACE, wait.as_mut()).await {
+        Ok(Ok(_)) => {
+            *exit_wait = None;
+            outcome.exit_seen = true;
+        }
+        Ok(Err(e)) => {
+            *exit_wait = None;
+            outcome
+                .warnings
+                .push(format!("Warning: could not wait for the exit: {e}"));
+        }
+        Err(_) => {}
+    }
+    outcome.exit_seen
+}
+
+/// Print a stop's warnings and confirm it if the exit was seen, before the run
+/// resolves.
+fn report_stop(outcome: StopOutcome, run: &UnrecordedRun, warn: &dyn Fn(Vec<String>)) {
+    warn(outcome.warnings);
+    if outcome.exit_seen {
+        run.confirm_stopped();
+    }
+}
+
+/// A raw terminal needs CRLF to keep the lines from staircasing.
+fn warn_on_raw_terminal(warnings: Vec<String>) {
+    for warning in &warnings {
+        eprint!("\r\n{warning}\r\n");
+    }
+}
+
+fn warn_on_stderr(warnings: Vec<String>) {
+    crate::commands::print_warnings(&mut std::io::stderr(), warnings);
+}
+
+/// Resolves with the signal exec asked for, and never for a run that is not
+/// unrecorded. A helper rather than an inline `if`, because `select!` still
+/// evaluates a disabled branch's expression.
+async fn requested_stop(run: Option<&mut UnrecordedRun>) -> i32 {
+    match run {
+        Some(run) => run.stop_requested().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The readers (and, when a payload is being fed, the writer) of one captured
@@ -1530,10 +2081,6 @@ impl OutputReaders {
 impl ExecPumps for OutputReaders {
     async fn output_failed(&mut self) -> DevError {
         std::future::pending().await
-    }
-
-    fn kill_on_output_failure(&self) -> bool {
-        false
     }
 
     async fn released(self) {
@@ -2052,7 +2599,8 @@ impl ContainerRuntime for AppleRuntime {
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
     ) -> BoxFut<'_, i32> {
-        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Rewrite)
+        let exec = InteractiveExec::new(user, workdir, env, KeyHandling::Rewrite, None);
+        self.exec_interactive_with(id, cmd, exec)
     }
 
     fn exec_interactive_raw(
@@ -2062,8 +2610,10 @@ impl ContainerRuntime for AppleRuntime {
         user: Option<&str>,
         workdir: Option<&str>,
         env: &[(String, SecretValue)],
+        unrecorded: Option<UnrecordedRun>,
     ) -> BoxFut<'_, i32> {
-        self.exec_interactive_with(id, cmd, user, workdir, env, KeyHandling::Raw)
+        let exec = InteractiveExec::new(user, workdir, env, KeyHandling::Raw, unrecorded);
+        self.exec_interactive_with(id, cmd, exec)
     }
 
     fn inspect_container(&self, id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -2286,6 +2836,8 @@ mod tests {
         exit_code: i32,
         /// What `start_process` refuses with, if it refuses at all.
         start_refusal: Option<&'static str>,
+        /// What `create_process` refuses with, if it refuses at all.
+        create_refusal: Option<&'static str>,
         created_terminal: AtomicBool,
         created_working_directory: Mutex<Option<String>>,
         created_stderr: AtomicBool,
@@ -2311,6 +2863,21 @@ mod tests {
         consumes_stdin: bool,
         /// What `start_process` read from stdin, when `consumes_stdin` is set.
         stdin_received: Mutex<Vec<u8>>,
+        /// Every signal `kill_process` received, in order.
+        signals: Mutex<Vec<i32>>,
+        /// What `kill_process` refuses with, if it refuses at all.
+        kill_refusal: Option<&'static str>,
+        /// Record the signal and then never answer, as a wedged daemon would.
+        kill_never_answers: bool,
+        /// Signals the running process ignores.
+        survives: Vec<i32>,
+        /// The exit code a signal ended the process with.
+        signal_exit_code: Mutex<Option<i32>>,
+        /// Woken whenever the process exits, so a parked wait answers.
+        exit_signalled: tokio::sync::Notify,
+        /// The process exits with its output pipes still open, as when a
+        /// child it left behind holds them.
+        output_outlives_the_exit: bool,
     }
 
     fn dup_fd(fd: RawFd) -> OwnedFd {
@@ -2409,6 +2976,13 @@ mod tests {
             }
         }
 
+        fn refusing_the_create_with(reason: &'static str) -> Self {
+            Self {
+                create_refusal: Some(reason),
+                ..Self::default()
+            }
+        }
+
         fn failing_wait() -> Self {
             Self {
                 wait_fails: true,
@@ -2431,6 +3005,40 @@ mod tests {
                 never_exits: true,
                 ..Self::producing(stdout, "", 0)
             }
+        }
+
+        /// A process that is already running and has produced nothing, for
+        /// driving the stop helper directly.
+        fn running() -> Self {
+            Self {
+                started: AtomicBool::new(true),
+                never_exits: true,
+                ..Self::default()
+            }
+        }
+
+        fn signals(&self) -> Vec<i32> {
+            self.signals.lock().unwrap().clone()
+        }
+
+        /// Resolves when the process exits, touching no pipes.
+        async fn exit_wait(&self) -> Result<i32, AppleContainerError> {
+            loop {
+                let notified = self.exit_signalled.notified();
+                if self.exited.load(Ordering::SeqCst) {
+                    let ended_by = *self.signal_exit_code.lock().unwrap();
+                    return Ok(ended_by.unwrap_or(self.exit_code));
+                }
+                notified.await;
+            }
+        }
+
+        fn end_process(&self) {
+            self.exited.store(true, Ordering::SeqCst);
+            if !self.output_outlives_the_exit {
+                self.close_output();
+            }
+            self.exit_signalled.notify_waiters();
         }
 
         /// Produces output and exits, but its wait request is slow to reach
@@ -2554,7 +3162,13 @@ mod tests {
                 stdout: Some(dup_fd(stdout)),
                 stderr: stderr.map(dup_fd),
             });
-            Box::pin(async { Ok(()) })
+            let refusal = self.create_refusal;
+            Box::pin(async move {
+                match refusal {
+                    Some(reason) => Err(AppleContainerError::XpcError(reason.to_string())),
+                    None => Ok(()),
+                }
+            })
         }
 
         /// Each request reaches the daemon when its future is polled, not when
@@ -2605,8 +3219,7 @@ mod tests {
                     return Ok(());
                 }
                 // The command runs to completion and exits, closing its pipes.
-                self.exited.store(true, Ordering::SeqCst);
-                self.close_output();
+                self.end_process();
                 Ok(())
             })
         }
@@ -2667,16 +3280,8 @@ mod tests {
                     // daemon drops: it is never answered.
                     std::future::pending::<()>().await;
                 }
-                let exit_code = self.exit_code;
                 // Answered once the process the caller starts behind it exits.
-                std::future::poll_fn(move |_| {
-                    if self.exited.load(Ordering::SeqCst) {
-                        std::task::Poll::Ready(Ok(exit_code))
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                })
-                .await
+                self.exit_wait().await
             })
         }
 
@@ -2684,14 +3289,29 @@ mod tests {
             &'a self,
             _container_id: &'a str,
             _process_id: &'a str,
-            _signal: i32,
+            signal: i32,
         ) -> DaemonFut<'a, ()> {
             self.record("kill");
-            // Deliberately closes nothing. Only a process closes its own
-            // pipes, by exiting; the daemon holds the copies it dup'd in
-            // `create_process` whether or not the kill reaches anything, and
-            // for a process it refused to start there is nothing to kill at
-            // all. A caller that waits for EOF here waits forever.
+            self.signals.lock().unwrap().push(signal);
+            if self.kill_never_answers {
+                return Box::pin(std::future::pending());
+            }
+            if let Some(reason) = self.kill_refusal {
+                return Box::pin(
+                    async move { Err(AppleContainerError::XpcError(reason.to_string())) },
+                );
+            }
+            // Closes nothing for a process that never started: the daemon
+            // holds the copies it dup'd in `create_process` whether or not the
+            // kill reaches anything, and a caller that waits for EOF there
+            // waits forever. A running process that takes the signal exits
+            // and closes its own pipes.
+            let running =
+                self.started.load(Ordering::SeqCst) && !self.exited.load(Ordering::SeqCst);
+            if running && !self.survives.contains(&signal) {
+                *self.signal_exit_code.lock().unwrap() = Some(128 + signal);
+                self.end_process();
+            }
             Box::pin(async { Ok(()) })
         }
     }
@@ -2919,7 +3539,11 @@ mod tests {
     /// closes anything. The readers have to be given up on either way.
     #[tokio::test]
     async fn a_refused_wait_releases_the_output_readers() {
-        let daemon = FakeExecDaemon::failing_wait_on_a_running_process();
+        // The process ignores the kill, so only a released reader can end this.
+        let daemon = FakeExecDaemon {
+            survives: vec![libc::SIGKILL],
+            ..FakeExecDaemon::failing_wait_on_a_running_process()
+        };
 
         let err = bounded_exec(&daemon)
             .await
@@ -3053,11 +3677,20 @@ mod tests {
         stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
         stderr: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     ) -> Result<i32, DevError> {
+        bounded_piped_exec_with(daemon, stdout, stderr, None).await
+    }
+
+    async fn bounded_piped_exec_with(
+        daemon: &FakeExecDaemon,
+        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        stderr: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        unrecorded: Option<UnrecordedRun>,
+    ) -> Result<i32, DevError> {
         let stdio = PipedStdio {
             stdin: None,
             stdout,
             stderr,
-            kill_on_output_failure: false,
+            unrecorded,
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -3084,6 +3717,26 @@ mod tests {
         );
     }
 
+    /// The same without a shell: the process was seen to exit, so the failed
+    /// drain still leaves the run confirmed, and nothing is signalled.
+    #[tokio::test]
+    async fn an_unrecorded_drain_failure_after_the_exit_leaves_the_run_confirmed() {
+        let daemon = FakeExecDaemon::producing("out", "", 0);
+        let (stdout, reader) = crate::runtime::fake_daemon::capture();
+        drop(reader);
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let result =
+            bounded_piped_exec_with(&daemon, stdout, Box::new(tokio::io::sink()), Some(run)).await;
+
+        assert!(
+            matches!(&result, Err(DevError::HostOutputClosed(_))),
+            "{result:?}"
+        );
+        assert!(control.confirmed_stopped());
+        assert!(daemon.signals().is_empty(), "{:?}", daemon.signals());
+    }
+
     /// `dev exec -- yes | head -1`: the reader going away ends the exec
     /// although the process would never exit. The process is not killed:
     /// that is the caller's release, which lets its session's traps run.
@@ -3102,35 +3755,619 @@ mod tests {
             "{result:?}"
         );
         assert!(!daemon.calls().contains(&"kill"), "{:?}", daemon.calls());
-        assert!(!daemon.output_readers_attached());
+        assert!(readers_released(&daemon).await);
     }
 
     /// The same in an image without a shell, where nothing was recorded for
-    /// the caller to hang up: the process is killed instead of left running.
+    /// the caller to hang up: the reader going away is told to the process as
+    /// SIGPIPE, and the exit it causes is confirmed.
     #[tokio::test]
-    async fn an_unrecorded_piped_exec_whose_reader_went_away_is_killed() {
+    async fn an_unrecorded_piped_exec_whose_reader_went_away_is_stopped_with_sigpipe() {
         let daemon = FakeExecDaemon::producing_forever("y\n");
         let (stdout, reader) = crate::runtime::fake_daemon::capture();
         drop(reader);
-        let stdio = PipedStdio {
-            stdin: None,
-            stdout,
-            stderr: Box::new(tokio::io::sink()),
-            kill_on_output_failure: true,
-        };
+        let (control, run) = crate::runtime::stop::unrecorded_run();
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run_piped_process(&daemon, "cid", &exec_config(), stdio),
-        )
-        .await
-        .expect("a piped exec must finish instead of hanging");
+        let result =
+            bounded_piped_exec_with(&daemon, stdout, Box::new(tokio::io::sink()), Some(run)).await;
 
         assert!(
             matches!(&result, Err(DevError::HostOutputClosed(_))),
             "{result:?}"
         );
-        assert!(daemon.calls().contains(&"kill"), "{:?}", daemon.calls());
+        assert_eq!(daemon.signals(), [libc::SIGPIPE]);
+        assert!(control.confirmed_stopped());
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_piped_exec_stops_with_the_signal_exec_asked_for() {
+        let daemon = FakeExecDaemon::producing_forever("y\n");
+        let (stdout, _reader) = crate::runtime::fake_daemon::capture();
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+        control.request_stop(libc::SIGHUP);
+
+        let result =
+            bounded_piped_exec_with(&daemon, stdout, Box::new(tokio::io::sink()), Some(run)).await;
+
+        let message = result.expect_err("a stopped run is an error").to_string();
+        assert!(
+            message.contains(&format!("stopped by signal {}", libc::SIGHUP)),
+            "{message}"
+        );
+        assert_eq!(daemon.signals(), [libc::SIGHUP]);
+        assert!(control.confirmed_stopped());
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_piped_exec_that_dev_fails_is_stopped_with_sigterm() {
+        let daemon = FakeExecDaemon::producing_forever("y\n");
+        let stdout = Box::new(crate::runtime::fake_daemon::FailingWrites(
+            std::io::ErrorKind::StorageFull,
+        ));
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let result =
+            bounded_piped_exec_with(&daemon, stdout, Box::new(tokio::io::sink()), Some(run)).await;
+
+        let message = result.expect_err("a failed relay is an error").to_string();
+        assert!(message.contains("relay stdout"), "{message}");
+        assert_eq!(daemon.signals(), [libc::SIGTERM]);
+        assert!(control.confirmed_stopped());
+    }
+
+    /// Once the exit is seen the run is confirmed, but held until the output
+    /// is drained, even while a grandchild holds it open: exec, signalled
+    /// during the drain, waits for it rather than losing the trailing output.
+    /// There is nothing left to signal.
+    #[tokio::test(start_paused = true)]
+    async fn an_unrecorded_piped_exec_holds_its_confirmed_run_through_the_drain() {
+        let daemon = FakeExecDaemon {
+            output_outlives_the_exit: true,
+            ..FakeExecDaemon::producing("out", "", 3)
+        };
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+        let stdio = PipedStdio {
+            stdin: None,
+            stdout: Box::new(tokio::io::sink()),
+            stderr: Box::new(tokio::io::sink()),
+            unrecorded: Some(run),
+        };
+        let config = exec_config();
+        let exec = run_piped_process(&daemon, "cid", &config, stdio);
+        tokio::pin!(exec);
+
+        let draining = tokio::time::timeout(std::time::Duration::from_secs(1), &mut exec).await;
+        assert!(draining.is_err(), "{draining:?}");
+        assert!(daemon.exited.load(Ordering::SeqCst));
+        assert!(control.request_stop(libc::SIGTERM));
+        assert!(control.confirmed_stopped());
+
+        // The relays end on EOF, which a paused clock would race.
+        tokio::time::resume();
+        daemon.close_output();
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(10), exec)
+            .await
+            .expect("the drain must end once the output is closed");
+        assert_eq!(finished.unwrap(), 3);
+        assert!(daemon.signals().is_empty(), "{:?}", daemon.signals());
+    }
+
+    /// A grandchild that never lets go of the output: once exec asks for a
+    /// stop, the drain gets one more grace and the run ends with the exit
+    /// code, well inside exec's budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_the_exit_lets_a_held_drain_go_after_the_grace() {
+        let daemon = FakeExecDaemon {
+            output_outlives_the_exit: true,
+            ..FakeExecDaemon::producing("out", "", 3)
+        };
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+        let stdio = PipedStdio {
+            stdin: None,
+            stdout: Box::new(tokio::io::sink()),
+            stderr: Box::new(tokio::io::sink()),
+            unrecorded: Some(run),
+        };
+        let config = exec_config();
+        let exec = run_piped_process(&daemon, "cid", &config, stdio);
+        tokio::pin!(exec);
+
+        let draining = tokio::time::timeout(std::time::Duration::from_secs(1), &mut exec).await;
+        assert!(draining.is_err(), "{draining:?}");
+        assert!(daemon.exited.load(Ordering::SeqCst));
+        let asked = tokio::time::Instant::now();
+        assert!(control.request_stop(libc::SIGTERM));
+        let finished = tokio::time::timeout(crate::session::RELEASE_BUDGET, exec)
+            .await
+            .expect("a stop must let the drain go");
+
+        assert_eq!(finished.unwrap(), 3);
+        assert_eq!(asked.elapsed(), STOP_GRACE);
+        assert!(control.confirmed_stopped());
+        assert!(daemon.signals().is_empty(), "{:?}", daemon.signals());
+    }
+
+    /// No exit wait is left to give, so the process gets the full grace after
+    /// SIGTERM, then SIGKILL, and the exit is never seen.
+    #[tokio::test]
+    async fn an_unrecorded_piped_exec_whose_wait_fails_is_terminated_then_killed() {
+        let daemon = FakeExecDaemon::failing_wait_on_a_running_process();
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let result = bounded_piped_exec_with(
+            &daemon,
+            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()),
+            Some(run),
+        )
+        .await;
+
+        let message = result.expect_err("a failed wait is an error").to_string();
+        assert!(message.contains("piped exec wait failed"), "{message}");
+        assert_eq!(daemon.signals(), [libc::SIGTERM, libc::SIGKILL]);
+        assert!(!control.confirmed_stopped());
+    }
+
+    #[tokio::test]
+    async fn a_piped_exec_refused_before_its_start_never_started() {
+        let daemons = [
+            (
+                "a refused create",
+                FakeExecDaemon::refusing_the_create_with("create refused"),
+            ),
+            ("a refused start", FakeExecDaemon::failing_start()),
+            ("a refused wait", FakeExecDaemon::failing_wait()),
+        ];
+        for (kind, daemon) in daemons {
+            let (result, _, _) = bounded_piped_exec(&daemon, None).await;
+
+            let err = result.expect_err("the exec was refused");
+            assert!(err.never_started(), "{kind}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_piped_exec_that_failed_after_its_start_is_not_marked() {
+        let daemon = FakeExecDaemon::failing_wait_on_a_running_process();
+
+        let (result, _, _) = bounded_piped_exec(&daemon, None).await;
+
+        let err = result.expect_err("a failed wait is an error");
+        assert!(!err.never_started(), "{err:?}");
+    }
+
+    /// The process never ran, so a gentler signal has nothing to clean up.
+    #[tokio::test]
+    async fn an_unrecorded_refused_start_is_killed_at_once() {
+        let daemon = FakeExecDaemon::failing_start();
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let result = bounded_piped_exec_with(
+            &daemon,
+            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()),
+            Some(run),
+        )
+        .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(daemon.signals(), [libc::SIGKILL]);
+        assert!(readers_released(&daemon).await);
+        assert!(!control.confirmed_stopped());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_piped_exec_is_never_signalled_on_its_endings() {
+        let gone = FakeExecDaemon::producing_forever("y\n");
+        let (stdout, reader) = crate::runtime::fake_daemon::capture();
+        drop(reader);
+        let result =
+            bounded_piped_exec_writing_to(&gone, stdout, Box::new(tokio::io::sink())).await;
+        assert!(matches!(&result, Err(DevError::HostOutputClosed(_))));
+        assert!(gone.signals().is_empty(), "{:?}", gone.signals());
+
+        let full = FakeExecDaemon::producing_forever("y\n");
+        let stdout = Box::new(crate::runtime::fake_daemon::FailingWrites(
+            std::io::ErrorKind::StorageFull,
+        ));
+        let result =
+            bounded_piped_exec_writing_to(&full, stdout, Box::new(tokio::io::sink())).await;
+        assert!(result.is_err());
+        assert!(full.signals().is_empty(), "{:?}", full.signals());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_piped_wait_failure_still_kills_once() {
+        let daemon = FakeExecDaemon::failing_wait_on_a_running_process();
+
+        let result = bounded_piped_exec_writing_to(
+            &daemon,
+            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()),
+        )
+        .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(daemon.signals(), [libc::SIGKILL]);
+    }
+
+    /// Runs the stop helper against a fake and returns what it saw with the
+    /// virtual time it took.
+    async fn stop_with(daemon: &FakeExecDaemon, signal: i32) -> (StopOutcome, std::time::Duration) {
+        let wait = daemon.exit_wait();
+        tokio::pin!(wait);
+        let began = tokio::time::Instant::now();
+        let outcome = stop_unrecorded_process(daemon, "cid", "pid", signal, Some(wait)).await;
+        (outcome, began.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_the_process_obeys_needs_no_sigkill() {
+        let daemon = FakeExecDaemon::running();
+
+        let (outcome, elapsed) = stop_with(&daemon, libc::SIGTERM).await;
+
+        assert_eq!(daemon.signals(), [libc::SIGTERM]);
+        assert!(outcome.exit_seen);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(elapsed < STOP_GRACE, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_escalates_to_sigkill_after_the_grace() {
+        let daemon = FakeExecDaemon {
+            survives: vec![libc::SIGTERM],
+            ..FakeExecDaemon::running()
+        };
+
+        let (outcome, elapsed) = stop_with(&daemon, libc::SIGTERM).await;
+
+        assert_eq!(daemon.signals(), [libc::SIGTERM, libc::SIGKILL]);
+        assert!(outcome.exit_seen);
+        assert_eq!(elapsed, STOP_GRACE);
+        assert_eq!(STOP_GRACE, std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_kill_is_reported_and_unconfirmed() {
+        let daemon = FakeExecDaemon {
+            kill_refusal: Some("no such process"),
+            ..FakeExecDaemon::running()
+        };
+
+        let (outcome, elapsed) = stop_with(&daemon, libc::SIGTERM).await;
+
+        assert!(!outcome.exit_seen);
+        assert_eq!(outcome.warnings.len(), 2, "{:?}", outcome.warnings);
+        for (warning, signal) in outcome.warnings.iter().zip([libc::SIGTERM, libc::SIGKILL]) {
+            assert!(warning.contains(&signal.to_string()), "{warning}");
+            assert!(warning.contains("no such process"), "{warning}");
+        }
+        assert_eq!(elapsed, 2 * STOP_GRACE);
+    }
+
+    /// A kill refused because the process had already gone is explained by
+    /// the exit the stop then sees.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_kill_is_not_reported_once_the_exit_is_seen() {
+        let daemon = FakeExecDaemon {
+            kill_refusal: Some("no such process"),
+            ..FakeExecDaemon::running()
+        };
+        daemon.end_process();
+
+        let (outcome, elapsed) = stop_with(&daemon, libc::SIGTERM).await;
+
+        assert_eq!(daemon.signals(), [libc::SIGTERM]);
+        assert!(outcome.exit_seen);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(elapsed, std::time::Duration::ZERO);
+    }
+
+    fn process_stop<'a>(
+        daemon: &'a FakeExecDaemon,
+        warn: &'a (dyn Fn(Vec<String>) + Sync),
+    ) -> ProcessStop<'a> {
+        ProcessStop {
+            daemon,
+            id: "cid",
+            process_id: "pid",
+            warn,
+        }
+    }
+
+    /// A warning sink that keeps what a stop reports.
+    fn keeping(warned: &Mutex<Vec<String>>) -> impl Fn(Vec<String>) + Sync + '_ {
+        move |warnings| warned.lock().unwrap().extend(warnings)
+    }
+
+    fn ignoring_warnings(_: Vec<String>) {}
+
+    fn refusing_kills() -> FakeExecDaemon {
+        FakeExecDaemon {
+            kill_refusal: Some("no such process"),
+            ..FakeExecDaemon::running()
+        }
+    }
+
+    /// Pumps with nothing to relay, for driving the wait helper directly.
+    struct NoPumps;
+
+    impl ExecPumps for NoPumps {
+        async fn released(self) {}
+
+        async fn output_failed(&mut self) -> DevError {
+            std::future::pending().await
+        }
+    }
+
+    /// `dev exec nosuchcmd`, or the captured `/bin/sh` probe on a shell-less
+    /// image: the kill that cleans up a process that never ran is expected to
+    /// be refused, so it is not reported, recorded or not.
+    #[tokio::test(start_paused = true)]
+    async fn abandoning_a_process_that_never_started_reports_nothing() {
+        for unrecorded in [false, true] {
+            let daemon = refusing_kills();
+            let (_control, run) = crate::runtime::stop::unrecorded_run();
+            let warned = Mutex::new(Vec::new());
+            let warn = keeping(&warned);
+
+            process_stop(&daemon, &warn)
+                .abandon(unrecorded.then_some(&run), Abandoned::NeverStarted)
+                .await;
+
+            assert_eq!(daemon.signals(), [libc::SIGKILL]);
+            let warned = warned.lock().unwrap().clone();
+            assert!(warned.is_empty(), "unrecorded {unrecorded}: {warned:?}");
+        }
+    }
+
+    /// Only the refusal is expected of that kill: one the daemon never answers
+    /// is given up on and said so.
+    #[tokio::test(start_paused = true)]
+    async fn abandoning_a_process_that_never_started_reports_a_kill_that_timed_out() {
+        let daemon = FakeExecDaemon {
+            kill_never_answers: true,
+            ..FakeExecDaemon::running()
+        };
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+        let warned = Mutex::new(Vec::new());
+        let warn = keeping(&warned);
+        let began = tokio::time::Instant::now();
+
+        process_stop(&daemon, &warn)
+            .abandon(Some(&run), Abandoned::NeverStarted)
+            .await;
+
+        assert_eq!(began.elapsed(), STOP_CALL_BUDGET);
+        assert_eq!(daemon.signals(), [libc::SIGKILL]);
+        let warned = warned.lock().unwrap().clone();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("gave up"), "{warned:?}");
+        assert!(!control.confirmed_stopped());
+    }
+
+    /// A failed exit wait leaves a process that did start, so a refused kill
+    /// of it is reported, recorded or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_kill_after_a_failed_wait_is_reported() {
+        let cases = [
+            (false, vec![libc::SIGKILL]),
+            (true, vec![libc::SIGTERM, libc::SIGKILL]),
+        ];
+        for (unrecorded, sent) in cases {
+            let daemon = refusing_kills();
+            let (_control, mut run) = crate::runtime::stop::unrecorded_run();
+            let warned = Mutex::new(Vec::new());
+            let warn = keeping(&warned);
+            let failed = std::future::ready(Err(AppleContainerError::XpcError("gone".into())));
+            tokio::pin!(failed);
+
+            let ended = process_stop(&daemon, &warn)
+                .wait_for_exit(failed, NoPumps, unrecorded.then_some(&mut run), "exec")
+                .await;
+
+            assert!(ended.is_err());
+            assert_eq!(daemon.signals(), sent);
+            let warned = warned.lock().unwrap().clone();
+            assert_eq!(warned.len(), sent.len(), "{warned:?}");
+            for (warning, signal) in warned.iter().zip(sent) {
+                assert!(warning.contains(&format!("signal {signal}")), "{warning}");
+                assert!(warning.contains("no such process"), "{warning}");
+            }
+        }
+    }
+
+    /// Runs an unrecorded `-it` run's grace against `daemon`'s exit wait,
+    /// alongside `meanwhile`, returning how it ended, what it warned, and the
+    /// virtual time it took.
+    async fn grace_with(
+        daemon: &FakeExecDaemon,
+        run: &mut UnrecordedRun,
+        meanwhile: impl std::future::Future<Output = ()>,
+    ) -> (Result<i32, DevError>, Vec<String>, std::time::Duration) {
+        let warned = Mutex::new(Vec::new());
+        let warn = keeping(&warned);
+        let wait = daemon.exit_wait();
+        tokio::pin!(wait);
+        let began = tokio::time::Instant::now();
+        let stop = process_stop(daemon, &warn);
+        let (ended, ()) = tokio::join!(stop.unrecorded_grace(run, wait), meanwhile);
+        let elapsed = began.elapsed();
+        let warned = warned.lock().unwrap().clone();
+        (ended, warned, elapsed)
+    }
+
+    const ASKED_AT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// The `-it` grace after a relay ended still holds the run, so a stop exec
+    /// asks for there is carried out at once, and its exit confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_asked_for_during_the_interactive_grace_is_carried_out() {
+        let daemon = FakeExecDaemon::running();
+        let (control, mut run) = crate::runtime::stop::unrecorded_run();
+        let asks = async {
+            tokio::time::sleep(ASKED_AT).await;
+            control.request_stop(libc::SIGHUP);
+        };
+
+        let (ended, warned, elapsed) = grace_with(&daemon, &mut run, asks).await;
+
+        let message = ended.expect_err("a stopped run is an error").to_string();
+        assert!(message.contains("stopped by signal 1"), "{message}");
+        assert_eq!(daemon.signals(), [libc::SIGHUP]);
+        assert!(control.confirmed_stopped());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert_eq!(elapsed, ASKED_AT);
+        assert!(ASKED_AT < TERMINATION_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_within_the_interactive_grace_is_confirmed() {
+        let daemon = FakeExecDaemon::running();
+        let (control, mut run) = crate::runtime::stop::unrecorded_run();
+        let exits = async {
+            tokio::time::sleep(ASKED_AT).await;
+            daemon.end_process();
+        };
+
+        let (ended, warned, elapsed) = grace_with(&daemon, &mut run, exits).await;
+
+        assert_eq!(ended.unwrap(), 0);
+        assert!(control.confirmed_stopped());
+        assert!(daemon.signals().is_empty(), "{:?}", daemon.signals());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert_eq!(elapsed, ASKED_AT);
+    }
+
+    /// The kill when the grace runs out watches for the exit, so one that
+    /// works is confirmed and reported the way a shell reports a signalled
+    /// child.
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_after_the_interactive_grace_that_sees_the_exit_confirms_it() {
+        let daemon = FakeExecDaemon::running();
+        let (control, mut run) = crate::runtime::stop::unrecorded_run();
+
+        let (ended, warned, elapsed) = grace_with(&daemon, &mut run, async {}).await;
+
+        assert_eq!(ended.unwrap(), 128 + libc::SIGTERM);
+        assert_eq!(daemon.signals(), [libc::SIGKILL]);
+        assert!(control.confirmed_stopped());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert_eq!(elapsed, TERMINATION_GRACE);
+    }
+
+    /// A kill whose exit is never seen confirms nothing, and the run is `dev`
+    /// failing on a command that may still be running, not a status.
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_after_the_interactive_grace_confirms_nothing() {
+        let daemon = FakeExecDaemon {
+            survives: vec![libc::SIGKILL],
+            ..FakeExecDaemon::running()
+        };
+        let (control, mut run) = crate::runtime::stop::unrecorded_run();
+
+        let (ended, warned, elapsed) = grace_with(&daemon, &mut run, async {}).await;
+
+        let failed = ended.expect_err("an unseen kill is a dev failure");
+        assert!(DevError::may_have_started(&Err::<i32, _>(failed)));
+        assert_eq!(daemon.signals(), [libc::SIGKILL]);
+        assert!(!control.confirmed_stopped());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert_eq!(elapsed, TERMINATION_GRACE + STOP_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kill_after_the_interactive_grace_is_bounded() {
+        let daemon = FakeExecDaemon {
+            kill_never_answers: true,
+            ..FakeExecDaemon::running()
+        };
+        let (control, mut run) = crate::runtime::stop::unrecorded_run();
+
+        let grace = grace_with(&daemon, &mut run, async {});
+        let (ended, warned, elapsed) =
+            tokio::time::timeout(TERMINATION_GRACE + crate::session::RELEASE_BUDGET, grace)
+                .await
+                .expect("the kill must be bounded");
+
+        let failed = ended.expect_err("an unseen kill is a dev failure");
+        assert!(DevError::may_have_started(&Err::<i32, _>(failed)));
+        assert!(!control.confirmed_stopped());
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("gave up"), "{warned:?}");
+        assert_eq!(elapsed, TERMINATION_GRACE + STOP_CALL_BUDGET + STOP_GRACE);
+    }
+
+    /// The `-it` exit arm and a grace that sees the exit both go through here:
+    /// the exit seen is what confirms the run.
+    #[tokio::test]
+    async fn an_interactive_exit_confirms_an_unrecorded_run() {
+        let daemon = FakeExecDaemon::running();
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let ended = process_stop(&daemon, &ignoring_warnings)
+            .interactive_exit(Some(&run), Ok(3))
+            .await;
+
+        assert_eq!(ended.unwrap(), 3);
+        assert!(control.confirmed_stopped());
+        assert!(daemon.signals().is_empty(), "{:?}", daemon.signals());
+    }
+
+    /// `dev exec -t` whose exit wait fails: nothing is left to wait on, so an
+    /// unrecorded run is terminated then killed, unconfirmed, and a recorded
+    /// one is left to the session release.
+    #[tokio::test(start_paused = true)]
+    async fn an_interactive_wait_failure_stops_only_an_unrecorded_run() {
+        let failed = || Err(AppleContainerError::XpcError("wait refused".to_string()));
+        let daemon = FakeExecDaemon::running();
+        let (control, run) = crate::runtime::stop::unrecorded_run();
+
+        let ended = process_stop(&daemon, &ignoring_warnings)
+            .interactive_exit(Some(&run), failed())
+            .await;
+
+        let message = ended.expect_err("a failed wait is an error").to_string();
+        assert!(
+            message.contains("exec_interactive wait failed"),
+            "{message}"
+        );
+        assert_eq!(daemon.signals(), [libc::SIGTERM, libc::SIGKILL]);
+        assert!(!control.confirmed_stopped());
+
+        let recorded = FakeExecDaemon::running();
+        let ended = process_stop(&recorded, &ignoring_warnings)
+            .interactive_exit(None, failed())
+            .await;
+        assert!(ended.is_err());
+        assert!(recorded.signals().is_empty(), "{:?}", recorded.signals());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_the_daemon_never_answers_is_given_up_on_within_the_release_budget() {
+        let daemon = FakeExecDaemon {
+            kill_never_answers: true,
+            ..FakeExecDaemon::running()
+        };
+
+        let (outcome, elapsed) = tokio::time::timeout(
+            crate::session::RELEASE_BUDGET * 2,
+            stop_with(&daemon, libc::SIGTERM),
+        )
+        .await
+        .expect("the stop must be bounded");
+
+        assert_eq!(daemon.signals(), [libc::SIGTERM, libc::SIGKILL]);
+        assert!(!outcome.exit_seen);
+        let gave_up = outcome
+            .warnings
+            .iter()
+            .filter(|w| w.contains("gave up"))
+            .count();
+        assert_eq!(gave_up, 2, "{:?}", outcome.warnings);
+        assert_eq!(elapsed, 2 * (STOP_CALL_BUDGET + STOP_GRACE));
+        assert!(elapsed < crate::session::RELEASE_BUDGET);
     }
 
     /// `dev exec -- yes > file` on a full disk: any failure to relay stdout
@@ -3152,10 +4389,10 @@ mod tests {
     }
 
     /// `dev shell` ends on the process's own status whatever ended its relay,
-    /// so its caller still releases its session; only `dev exec -t` ends on
-    /// a closed host stdout.
+    /// so its caller still releases its session; a `dev exec -t` relay error
+    /// ends at once.
     #[test]
-    fn only_a_raw_relay_ends_on_a_closed_host_stdout() {
+    fn a_raw_relay_error_ends_at_once_and_a_shell_relay_awaits_the_exit() {
         let closed = || {
             Err(DevError::HostOutputClosed(
                 std::io::ErrorKind::BrokenPipe.into(),
@@ -3163,11 +4400,29 @@ mod tests {
         };
         let refused_key = || Err(DevError::Io(std::io::ErrorKind::BrokenPipe.into()));
 
-        let shell = relay_ended(closed(), KeyHandling::Rewrite);
         let raw = relay_ended(closed(), KeyHandling::Raw);
         let raw_key = relay_ended(refused_key(), KeyHandling::Raw);
         let raw_eof = relay_ended(Ok(RelayEnd::OutputClosed), KeyHandling::Raw);
+        let raw_stdin = relay_ended(Ok(RelayEnd::StdinClosed), KeyHandling::Raw);
+        let shell = relay_ended(closed(), KeyHandling::Rewrite);
+        let shell_key = relay_ended(refused_key(), KeyHandling::Rewrite);
 
+        assert!(
+            matches!(raw, RelayEnded::EndNow(DevError::HostOutputClosed(_))),
+            "{raw:?}"
+        );
+        assert!(
+            matches!(raw_key, RelayEnded::EndNow(DevError::Io(_))),
+            "{raw_key:?}"
+        );
+        assert!(
+            matches!(raw_eof, RelayEnded::AwaitExit(None)),
+            "{raw_eof:?}"
+        );
+        assert!(
+            matches!(raw_stdin, RelayEnded::AwaitExit(None)),
+            "{raw_stdin:?}"
+        );
         assert!(
             matches!(
                 shell,
@@ -3176,17 +4431,24 @@ mod tests {
             "{shell:?}"
         );
         assert!(
-            matches!(raw, RelayEnded::OutputClosed(DevError::HostOutputClosed(_))),
-            "{raw:?}"
+            matches!(shell_key, RelayEnded::AwaitExit(Some(DevError::Io(_)))),
+            "{shell_key:?}"
         );
-        assert!(
-            matches!(raw_key, RelayEnded::AwaitExit(Some(DevError::Io(_)))),
-            "{raw_key:?}"
-        );
-        assert!(
-            matches!(raw_eof, RelayEnded::AwaitExit(None)),
-            "{raw_eof:?}"
-        );
+    }
+
+    #[test]
+    fn an_interactive_exit_reports_the_status_or_names_the_failed_wait() {
+        assert!(matches!(interactive_exit(Ok(3)), Ok(3)));
+
+        let failed = interactive_exit(Err(AppleContainerError::XpcError("gone".into())));
+
+        match failed {
+            Err(DevError::Runtime(m)) => {
+                assert!(m.contains("exec_interactive wait failed"), "{m}");
+                assert!(m.contains("gone"), "{m}");
+            }
+            other => panic!("expected a runtime error, got {other:?}"),
+        }
     }
 
     /// As on Docker, a host stderr nobody reads neither ends the command nor
@@ -3309,7 +4571,7 @@ mod tests {
     }
 
     /// A payload larger than the pipe buffer for a process the daemon never
-    /// starts leaves the writer parked on a full pipe; `abandon_process` must
+    /// starts leaves the writer parked on a full pipe; `or_abandon` must
     /// unwind it, or the runtime waits on that task at shutdown and
     /// `dev shell` cannot exit after a failed paste. Fails (or hangs, which
     /// is why this is bounded) if the writer is a blocking thread or is not

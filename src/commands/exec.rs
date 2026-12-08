@@ -9,6 +9,8 @@ use crate::devcontainer::secrets::{
     ProviderRegistry, ResolveTime, SecretRef, SecretValue, ValidatedSecrets,
 };
 use crate::error::DevError;
+use crate::runtime::UnrecordedRun;
+use crate::runtime::stop::{StopControl, unrecorded_run};
 use crate::runtime::{
     ContainerInfo, ContainerRuntime, ExecResult, PipedStdio, detect_runtime,
     find_running_container, resolve_remote_user,
@@ -16,6 +18,7 @@ use crate::runtime::{
 use crate::session::{self, SessionKind};
 use crate::util::naming::workspace_hash;
 use crate::util::paths::DevHome;
+use crate::util::process::watch_signal;
 
 /// What `dev exec` was asked to do beyond the command itself.
 #[derive(Clone, Copy)]
@@ -131,7 +134,7 @@ pub(crate) async fn run_with_runtime(
         secrets: &setup.secrets,
     };
     let signals = ExitSignals::watch()?;
-    match attend_command(&target, cmd, probe, io, signals).await? {
+    match attend_command(&target, cmd, probe, io, signals, &mut std::io::stderr()).await? {
         Outcome::Finished(code) => Ok(code),
         // Nothing of the command's own to report, only the signal this process took.
         Outcome::Signalled(signal) => Ok(128 + signal),
@@ -335,18 +338,19 @@ enum Outcome {
     OutputClosed,
 }
 
-/// How a `dev exec` command talks to the caller.
+/// How a `dev exec` command talks to the caller. A run that recorded no
+/// session carries the runtime's half of a stop request in either variant.
 enum ExecIo {
     /// Separate byte streams; stdin only with `-i`.
     Piped(PipedStdio),
     /// The caller's terminal, with keystrokes forwarded untouched.
-    RawTty,
+    RawTty(Option<UnrecordedRun>),
 }
 
 impl ExecIo {
     fn chosen(options: &ExecOptions<'_>, stdio: PipedStdio) -> Self {
         if options.tty {
-            return Self::RawTty;
+            return Self::RawTty(None);
         }
         if options.interactive {
             return Self::Piped(stdio);
@@ -357,15 +361,15 @@ impl ExecIo {
         })
     }
 
-    /// With no session to hang up, the runtime is asked to kill the command
-    /// when its output can no longer be relayed.
-    fn unrecorded(self) -> Self {
+    /// With no session to hang up, the runtime is the only thing that can stop
+    /// the command, so it gets the means to hear a stop request.
+    fn unrecorded(self, run: UnrecordedRun) -> Self {
         match self {
             Self::Piped(stdio) => Self::Piped(PipedStdio {
-                kill_on_output_failure: true,
+                unrecorded: Some(run),
                 ..stdio
             }),
-            Self::RawTty => Self::RawTty,
+            Self::RawTty(_) => Self::RawTty(Some(run)),
         }
     }
 }
@@ -396,42 +400,95 @@ struct ExecTarget<'a> {
 ///   write to that stdout ([`DevError::HostOutputClosed`]): its own sessions are
 ///   released, then 141 and no error line, as SIGPIPE ends a local command;
 /// - `dev` itself failed: its own sessions are released, since the command may
-///   have started, then 125, with the error printed.
+///   have started, then 125, with the error printed. A failure the runtime
+///   marked as raised before the start is not released.
 ///
 /// A failed write into the container or to stderr is never the third case.
 /// Every release is bounded by [`session::RELEASE_BUDGET`]. No runtime stops
 /// a recorded command itself. Without a shell (`ShellProbe::Missing`) nothing
-/// was recorded, so no release is attempted, and the command keeps running in
-/// the container unless the runtime kills it (Apple's piped exec does).
+/// was recorded, so no release is attempted. Instead the runtime is handed a
+/// stop request to act on, and when an abnormal ending (a signal included) of
+/// a run that did not fail before its start is not confirmed as stopped, one
+/// warning to `warnings` says the command may still be running. Only the
+/// runtime's confirmation says it is not.
 async fn attend_command(
     target: &ExecTarget<'_>,
     cmd: &[String],
     probe: ShellProbe,
     io: ExecIo,
     signals: impl SignalSource,
+    warnings: &mut (dyn std::io::Write + Send),
 ) -> Result<Outcome, DevError> {
-    let running = run_command_once(target, cmd, probe, io);
-    match until_signalled(running, signals, target, probe).await {
+    match probe {
+        ShellProbe::Present => attend_recorded(target, cmd, io, signals).await,
+        ShellProbe::Missing => attend_unrecorded(target, cmd, io, signals, warnings).await,
+    }
+}
+
+async fn attend_recorded(
+    target: &ExecTarget<'_>,
+    cmd: &[String],
+    io: ExecIo,
+    signals: impl SignalSource,
+) -> Result<Outcome, DevError> {
+    let running = run_command_once(target, cmd, ShellProbe::Present, io);
+    let result = until_signalled(running, signals, target).await;
+    if matches!(&result, Ok(ran) if failed_after_start(ran)) {
+        release_own_sessions(target).await;
+    }
+    outcome_of(result)
+}
+
+async fn attend_unrecorded(
+    target: &ExecTarget<'_>,
+    cmd: &[String],
+    io: ExecIo,
+    signals: impl SignalSource,
+    warnings: &mut (dyn std::io::Write + Send),
+) -> Result<Outcome, DevError> {
+    let (stop, run) = unrecorded_run();
+    let running = run_command_once(target, cmd, ShellProbe::Missing, io.unrecorded(run));
+    let result = until_signalled_unrecorded(running, signals, &stop).await;
+    let may_be_running = match &result {
+        Ok(ran) => failed_after_start(ran),
+        Err(signalled) => signalled
+            .resolved
+            .as_ref()
+            .is_none_or(DevError::may_have_started),
+    };
+    if may_be_running && !stop.confirmed_stopped() {
+        crate::commands::print_warnings(warnings, [LEFT_RUNNING_NOTE.to_string()]);
+    }
+    outcome_of(result.map_err(|signalled| signalled.signal))
+}
+
+/// A failure the command may have started before, so may have left running.
+fn failed_after_start(ran: &Result<i32, DevError>) -> bool {
+    ran.is_err() && DevError::may_have_started(ran)
+}
+
+/// The note for an abnormal ending the runtime did not confirm it stopped.
+const LEFT_RUNNING_NOTE: &str = "Warning: the image has no /bin/sh, so dev could not stop the command; it may still be running in the container";
+
+fn outcome_of(result: Result<Result<i32, DevError>, i32>) -> Result<Outcome, DevError> {
+    match result {
         Ok(Ok(code)) => Ok(Outcome::Finished(code)),
-        Ok(Err(failed)) => {
-            release_own_sessions(target, probe).await;
-            match failed {
-                DevError::HostOutputClosed(_) => Ok(Outcome::OutputClosed),
-                failed => Err(failed),
-            }
-        }
+        Ok(Err(DevError::HostOutputClosed(_))) => Ok(Outcome::OutputClosed),
+        Ok(Err(failed)) => Err(failed),
         Err(signal) => Ok(Outcome::Signalled(signal)),
     }
 }
 
-/// A run without a shell recorded no session, and a release would only fail
-/// on the missing `/bin/sh` reading the markers.
-async fn release_own_sessions(target: &ExecTarget<'_>, probe: ShellProbe) {
-    if let ShellProbe::Missing = probe {
-        return;
-    }
+async fn release_own_sessions(target: &ExecTarget<'_>) {
     let (runtime, container_id, user) = (target.runtime, target.container_id, target.user);
-    session::release_own_sessions_bounded(runtime, container_id, user, target.host.pid).await;
+    session::release_own_sessions_bounded(
+        runtime,
+        container_id,
+        user,
+        target.host.pid,
+        &mut std::io::stderr(),
+    )
+    .await;
 }
 
 /// Where the exit signals a command watches for come from.
@@ -467,6 +524,18 @@ impl SignalSource for ScriptedSignals {
     }
 }
 
+/// Fails the test, rather than hanging it, when a release is not bounded.
+/// Registered before anything idles, so under a paused clock it cannot fire
+/// ahead of the budget it is checking.
+#[cfg(test)]
+pub(crate) async fn bounded_by_twice_the_budget<T>(
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::time::timeout(session::RELEASE_BUDGET * 2, work)
+        .await
+        .expect("the release must give up within its budget")
+}
+
 /// SIGINT, SIGTERM and SIGHUP, caught from the moment this is made. Tokio
 /// keeps a handler installed for the rest of the process once there is one,
 /// so a signal that lands before anything waits on these is held, not fatal.
@@ -478,14 +547,13 @@ pub(crate) struct ExitSignals {
 
 impl ExitSignals {
     pub(crate) fn watch() -> anyhow::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let watch = |kind: SignalKind, name: &str| {
-            signal(kind).map_err(|e| anyhow::anyhow!("watch {name}: {e}"))
-        };
+        use tokio::signal::unix::SignalKind;
         Ok(Self {
-            interrupt: watch(SignalKind::interrupt(), "SIGINT")?,
-            terminate: watch(SignalKind::terminate(), "SIGTERM")?,
-            hangup: watch(SignalKind::hangup(), "SIGHUP")?,
+            interrupt: watch_signal(SignalKind::interrupt(), "SIGINT")
+                .map_err(anyhow::Error::msg)?,
+            terminate: watch_signal(SignalKind::terminate(), "SIGTERM")
+                .map_err(anyhow::Error::msg)?,
+            hangup: watch_signal(SignalKind::hangup(), "SIGHUP").map_err(anyhow::Error::msg)?,
         })
     }
 }
@@ -508,7 +576,6 @@ async fn until_signalled<F: std::future::Future>(
     work: F,
     mut signals: impl SignalSource,
     target: &ExecTarget<'_>,
-    probe: ShellProbe,
 ) -> Result<F::Output, i32> {
     let mut work = Box::pin(work);
     let signalled = tokio::select! {
@@ -516,8 +583,50 @@ async fn until_signalled<F: std::future::Future>(
         signal = signals.next() => signal,
     };
     drop(work);
-    release_own_sessions(target, probe).await;
+    release_own_sessions(target).await;
     Err(signalled)
+}
+
+/// A signal that ended an unrecorded run, and what the run resolved to while
+/// exec waited for its stop, if it did.
+struct SignalledRun<T> {
+    signal: i32,
+    resolved: Option<T>,
+}
+
+/// [`until_signalled`] for a run that recorded no session, so there is nothing
+/// to release. A runtime still holding the run is asked to stop it, and waited
+/// for up to [`session::RELEASE_BUDGET`]; a second signal ends that wait.
+/// Either way the first signal is the answer.
+async fn until_signalled_unrecorded<F: std::future::Future>(
+    work: F,
+    mut signals: impl SignalSource,
+    stop: &StopControl,
+) -> Result<F::Output, SignalledRun<F::Output>> {
+    let mut work = Box::pin(work);
+    let signal = tokio::select! {
+        output = &mut work => return Ok(output),
+        signal = signals.next() => signal,
+    };
+    let resolved = if stop.request_stop(signal) {
+        wait_for_stop(&mut work, &mut signals).await
+    } else {
+        None
+    };
+    Err(SignalledRun { signal, resolved })
+}
+
+/// The run's result, if it resolves in time. The caller reads from it only
+/// whether the start failed: the runtime's confirmation alone says whether a
+/// command that started is still running.
+async fn wait_for_stop<F: std::future::Future + Unpin>(
+    work: &mut F,
+    signals: &mut impl SignalSource,
+) -> Option<F::Output> {
+    tokio::select! {
+        resolved = tokio::time::timeout(session::RELEASE_BUDGET, work) => resolved.ok(),
+        _ = signals.next() => None,
+    }
 }
 
 /// Run the command so that it can be found again, or plainly when the probe
@@ -546,7 +655,7 @@ async fn run_command_once(
         secrets,
     } = *target;
     let (argv, io) = match probe {
-        ShellProbe::Missing => (cmd.to_vec(), io.unrecorded()),
+        ShellProbe::Missing => (cmd.to_vec(), io),
         ShellProbe::Present => (
             session::registered_command(cmd, SessionKind::Exec, host),
             io,
@@ -559,9 +668,9 @@ async fn run_command_once(
                 .exec_piped(container_id, &argv, user, workdir, secrets, stdio)
                 .await
         }
-        ExecIo::RawTty => {
+        ExecIo::RawTty(unrecorded) => {
             runtime
-                .exec_interactive_raw(container_id, &argv, user, workdir, secrets)
+                .exec_interactive_raw(container_id, &argv, user, workdir, secrets, unrecorded)
                 .await
         }
     };
@@ -577,9 +686,11 @@ fn refuse_missing_shell(
     result: Result<i32, DevError>,
 ) -> Result<i32, DevError> {
     match result {
-        Err(e) if runtime.exec_reports_missing_command(&e) => Err(DevError::Runtime(format!(
-            "the container has no /bin/sh to record the session with; nothing ran: {e}"
-        ))),
+        Err(e) if runtime.exec_reports_missing_command(&e) => {
+            Err(DevError::not_started(DevError::Runtime(format!(
+                "the container has no /bin/sh to record the session with; nothing ran: {e}"
+            ))))
+        }
         other => other,
     }
 }
@@ -618,8 +729,8 @@ fn reports_missing_shell(result: &ExecResult) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallerIo, ExecIo, ExecOptions, ExecTarget, Outcome, ScriptedSignals, ShellProbe,
-        attend_command, exit_status, run_with_runtime,
+        CallerIo, ExecIo, ExecOptions, ExecTarget, LEFT_RUNNING_NOTE, Outcome, ScriptedSignals,
+        ShellProbe, attend_command, bounded_by_twice_the_budget, exit_status, run_with_runtime,
     };
     use crate::devcontainer::VariableContext;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
@@ -631,7 +742,7 @@ mod tests {
     use crate::runtime::piped::write_host_stdout;
     use crate::runtime::{
         AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-        ExecResult, ImageMetadata, PipedStdio,
+        ExecResult, ImageMetadata, PipedStdio, UnrecordedRun,
     };
     use crate::util::paths::DevHome;
     use crate::util::workspace_labels;
@@ -677,6 +788,7 @@ mod tests {
         /// The sweep finds a shell, but the recorded run does not.
         shell_lost_before_the_run: bool,
         refuses_the_exec: bool,
+        refuses_before_the_start: bool,
         holds_until: Option<Arc<Notify>>,
         /// What the user's command, run through `exec_interactive_raw`, was asked to do.
         raw_ttys: Arc<Mutex<Vec<ExecCall>>>,
@@ -689,8 +801,33 @@ mod tests {
         raw_failure: Option<fn() -> DevError>,
         /// How many marker reads came after the command had run, as a release's do.
         releases_tried: Arc<Mutex<usize>>,
-        /// Whether each piped run asked to be killed once its output failed.
-        kill_on_output_failure: Arc<Mutex<Vec<bool>>>,
+        /// Whether an `UnrecordedRun` came with each user command.
+        unrecorded_runs: Arc<Mutex<Vec<bool>>>,
+        stopping: Stopping,
+        /// Confirms the stop of a run that ends in an error.
+        stops_itself_on_failure: bool,
+        stops_requested: Arc<Mutex<Vec<i32>>>,
+    }
+
+    /// How a held run answers a stop request.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stopping {
+        /// The run is dropped at once, as a runtime that cannot stop one does.
+        DropsTheRun,
+        WhenAsked,
+        Never,
+        /// The request is heard, but the command runs on until it is released,
+        /// and its exit is then confirmed, as Apple confirms every exit it sees.
+        Ignored,
+        /// The request is heard and the run resolves `Ok(143)` unconfirmed: a
+        /// runtime that reports a status it never saw the process exit with.
+        KilledUnseen,
+        /// The request arrives during start-up and the start then fails, so
+        /// the run resolves as never started.
+        FailsToStart,
+        /// The request is heard and the run resolves as `dev` failing after
+        /// the start, confirming nothing.
+        FailsAfterTheStart,
     }
 
     impl ExecFakeRuntime {
@@ -714,13 +851,17 @@ mod tests {
                 printing: (Vec::new(), Vec::new(), 0),
                 shell_lost_before_the_run: false,
                 refuses_the_exec: false,
+                refuses_before_the_start: false,
                 holds_until: None,
                 raw_ttys: Arc::new(Mutex::new(Vec::new())),
                 recorded_marker: None,
                 release_never_answers: false,
                 raw_failure: None,
                 releases_tried: Arc::new(Mutex::new(0)),
-                kill_on_output_failure: Arc::new(Mutex::new(Vec::new())),
+                unrecorded_runs: Arc::new(Mutex::new(Vec::new())),
+                stopping: Stopping::DropsTheRun,
+                stops_itself_on_failure: false,
+                stops_requested: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -728,8 +869,113 @@ mod tests {
             *self.releases_tried.lock().unwrap() > 0
         }
 
-        fn kill_on_output_failure_asked(&self) -> Vec<bool> {
-            self.kill_on_output_failure.lock().unwrap().clone()
+        fn unrecorded_runs(&self) -> Vec<bool> {
+            self.unrecorded_runs.lock().unwrap().clone()
+        }
+
+        fn stops_requested(&self) -> Vec<i32> {
+            self.stops_requested.lock().unwrap().clone()
+        }
+
+        /// A held run stops when asked, confirms it, and resolves `Ok(0)` so a
+        /// run result taken for the outcome would show.
+        fn stopping_when_asked(mut self) -> Self {
+            self.stopping = Stopping::WhenAsked;
+            self
+        }
+
+        /// A held run hears the request and never resolves.
+        fn never_stopping(mut self) -> Self {
+            self.stopping = Stopping::Never;
+            self
+        }
+
+        /// A held run hears the request but ends only when released.
+        fn ignoring_a_stop(mut self) -> Self {
+            self.stopping = Stopping::Ignored;
+            self
+        }
+
+        /// A held run resolves `Ok` on a request without confirming a stop.
+        fn killing_without_seeing_the_exit(mut self) -> Self {
+            self.stopping = Stopping::KilledUnseen;
+            self
+        }
+
+        /// A held run hears the request, then fails to start.
+        fn failing_to_start_after_a_stop(mut self) -> Self {
+            self.stopping = Stopping::FailsToStart;
+            self
+        }
+
+        /// A held run hears the request, then fails after its start.
+        fn failing_after_the_start_on_a_stop(mut self) -> Self {
+            self.stopping = Stopping::FailsAfterTheStart;
+            self
+        }
+
+        /// Holds the run as well, as a runtime that stops one has to.
+        fn stopping_itself_when_it_fails(mut self) -> Self {
+            self.stops_itself_on_failure = true;
+            self.stopping = Stopping::WhenAsked;
+            self
+        }
+
+        /// The run, unless this runtime drops it at once.
+        fn held(&self, unrecorded: Option<UnrecordedRun>) -> Option<UnrecordedRun> {
+            unrecorded.filter(|_| self.stopping != Stopping::DropsTheRun)
+        }
+
+        /// Ends the run as the user's command would: held until released, and
+        /// stopped on a request when this runtime stops runs.
+        async fn hold_the_run(
+            &self,
+            unrecorded: &mut Option<UnrecordedRun>,
+            exit: i32,
+        ) -> Result<i32, DevError> {
+            let Some(release) = self.holds_until.clone() else {
+                return Ok(exit);
+            };
+            let Some(run) = unrecorded.as_mut() else {
+                release.notified().await;
+                return Ok(exit);
+            };
+            tokio::select! {
+                () = release.notified() => Ok(exit),
+                signal = run.stop_requested() => {
+                    self.stops_requested.lock().unwrap().push(signal);
+                    match self.stopping {
+                        Stopping::Never => std::future::pending::<()>().await,
+                        Stopping::Ignored => {
+                            release.notified().await;
+                            run.confirm_stopped();
+                            return Ok(exit);
+                        }
+                        Stopping::KilledUnseen => return Ok(128 + libc::SIGTERM),
+                        Stopping::FailsToStart => {
+                            return Err(DevError::not_started(DevError::Runtime(
+                                REFUSED_BEFORE_THE_START.into(),
+                            )));
+                        }
+                        Stopping::FailsAfterTheStart => {
+                            return Err(DevError::Runtime("exec refused".into()));
+                        }
+                        _ => {}
+                    }
+                    run.confirm_stopped();
+                    Ok(0)
+                }
+            }
+        }
+
+        fn confirm_a_failure_stopped(
+            &self,
+            ran: &Result<i32, DevError>,
+            unrecorded: &Option<UnrecordedRun>,
+        ) {
+            if let (Err(_), Some(run), true) = (ran, unrecorded, self.stops_itself_on_failure) {
+                run.confirm_stopped();
+            }
         }
 
         /// The daemon stops answering once the command has run, so a release
@@ -827,6 +1073,11 @@ mod tests {
 
         fn refusing_the_exec(mut self) -> Self {
             self.refuses_the_exec = true;
+            self
+        }
+
+        fn refusing_before_the_start(mut self) -> Self {
+            self.refuses_before_the_start = true;
             self
         }
 
@@ -960,7 +1211,7 @@ mod tests {
         }
 
         fn exec_reports_missing_command(&self, error: &DevError) -> bool {
-            matches!(error, DevError::Runtime(message) if message.contains("no such file"))
+            matches!(error.without_start_mark(), DevError::Runtime(message) if message.contains("no such file"))
         }
 
         fn exec_piped(
@@ -978,39 +1229,47 @@ mod tests {
                 workdir.map(str::to_string),
                 expose(env),
             ));
-            self.kill_on_output_failure
+            self.unrecorded_runs
                 .lock()
                 .unwrap()
-                .push(stdio.kill_on_output_failure);
+                .push(stdio.unrecorded.is_some());
+            let mut unrecorded = self.held(stdio.unrecorded.take());
             let no_shell = (self.without_a_shell || self.shell_lost_before_the_run)
                 && cmd.first().is_some_and(|arg| arg == "/bin/sh");
             let refuses = self.refuses_the_exec;
+            let refuses_before_the_start = self.refuses_before_the_start;
             let (out, err, exit) = self.printing.clone();
             let stdin_seen = self.stdin_seen.clone();
-            let holds_until = self.holds_until.clone();
             Box::pin(async move {
-                if no_shell {
-                    return Err(DevError::Runtime(
-                        r#"exec: "/bin/sh": no such file or directory"#.into(),
-                    ));
+                let ran = async {
+                    if no_shell {
+                        return Err(DevError::not_started(DevError::Runtime(
+                            r#"exec: "/bin/sh": no such file or directory"#.into(),
+                        )));
+                    }
+                    if refuses_before_the_start {
+                        return Err(DevError::not_started(DevError::Runtime(
+                            REFUSED_BEFORE_THE_START.into(),
+                        )));
+                    }
+                    if refuses {
+                        return Err(DevError::Runtime("exec refused".into()));
+                    }
+                    if let Some(mut stdin) = stdio.stdin {
+                        let mut input = Vec::new();
+                        stdin.read_to_end(&mut input).await.unwrap();
+                        *stdin_seen.lock().unwrap() = Some(input);
+                    }
+                    // A failed stdout write ends the relay and a failed stderr
+                    // write does not, as in docker's demux.
+                    write_host_stdout(&mut stdio.stdout, &out).await?;
+                    let _ = stdio.stderr.write_all(&err).await;
+                    let _ = stdio.stderr.flush().await;
+                    self.hold_the_run(&mut unrecorded, exit).await
                 }
-                if refuses {
-                    return Err(DevError::Runtime("exec refused".into()));
-                }
-                if let Some(mut stdin) = stdio.stdin {
-                    let mut input = Vec::new();
-                    stdin.read_to_end(&mut input).await.unwrap();
-                    *stdin_seen.lock().unwrap() = Some(input);
-                }
-                // A failed stdout write ends the relay and a failed stderr
-                // write does not, as in docker's demux.
-                write_host_stdout(&mut stdio.stdout, &out).await?;
-                let _ = stdio.stderr.write_all(&err).await;
-                let _ = stdio.stderr.flush().await;
-                if let Some(release) = holds_until {
-                    release.notified().await;
-                }
-                Ok(exit)
+                .await;
+                self.confirm_a_failure_stopped(&ran, &unrecorded);
+                ran
             })
         }
 
@@ -1032,6 +1291,7 @@ mod tests {
             user: Option<&str>,
             workdir: Option<&str>,
             env: &[(String, SecretValue)],
+            unrecorded: Option<UnrecordedRun>,
         ) -> BoxFut<'_, i32> {
             let call = (
                 cmd.to_vec(),
@@ -1040,11 +1300,19 @@ mod tests {
                 expose(env),
             );
             self.raw_ttys.lock().unwrap().push(call);
-            let ran = match self.raw_failure {
-                Some(failure) => Err(failure()),
-                None => Ok(self.printing.2),
-            };
-            Box::pin(async move { ran })
+            self.unrecorded_runs
+                .lock()
+                .unwrap()
+                .push(unrecorded.is_some());
+            let mut unrecorded = self.held(unrecorded);
+            Box::pin(async move {
+                let ran = match self.raw_failure {
+                    Some(failure) => Err(failure()),
+                    None => self.hold_the_run(&mut unrecorded, self.printing.2).await,
+                };
+                self.confirm_a_failure_stopped(&ran, &unrecorded);
+                ran
+            })
         }
 
         fn inspect_container(&self, _id: &str) -> BoxFut<'_, ContainerInfo> {
@@ -1141,7 +1409,7 @@ mod tests {
             stdin: Some(Box::new(std::io::Cursor::new(Vec::new()))),
             stdout: Box::new(tokio::io::sink()),
             stderr: Box::new(tokio::io::sink()),
-            kill_on_output_failure: false,
+            unrecorded: None,
         })
     }
 
@@ -1176,7 +1444,7 @@ mod tests {
             stdin: Some(Box::new(std::io::Cursor::new(stdin.to_vec()))),
             stdout,
             stderr,
-            kill_on_output_failure: false,
+            unrecorded: None,
         };
         let seen = Captured {
             stdout: stdout_seen,
@@ -2284,6 +2552,7 @@ mod tests {
             stdout,
             ShellProbe::Present,
             ScriptedSignals::after(&[]),
+            &mut Vec::new(),
         ))
         .await;
 
@@ -2308,6 +2577,7 @@ mod tests {
             Box::new(tokio::io::sink()),
             ShellProbe::Present,
             signals,
+            &mut Vec::new(),
         ))
         .await;
 
@@ -2318,21 +2588,14 @@ mod tests {
         );
     }
 
-    /// Fails the test, rather than hanging it, when a release is not bounded.
-    /// Registered before anything idles, so under a paused clock it cannot
-    /// fire ahead of the budget it is checking.
-    async fn bounded_by_twice_the_budget<T>(work: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(crate::session::RELEASE_BUDGET * 2, work)
-            .await
-            .expect("the release must give up within its budget")
-    }
-
-    /// Attend one piped `yes` writing to `stdout`, as this process.
-    async fn attend_piped(
+    /// Attend one `yes` through `io`, as this process, with the warnings the
+    /// attending printed collected in `warned`.
+    async fn attend(
         runtime: &ExecFakeRuntime,
-        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        io: ExecIo,
         probe: ShellProbe,
         signals: ScriptedSignals,
+        warned: &mut Vec<u8>,
     ) -> Result<Outcome, DevError> {
         let host = crate::session::HostIdentity {
             pid: std::process::id(),
@@ -2347,13 +2610,32 @@ mod tests {
             host: &host,
             secrets: &[],
         };
+        attend_command(&target, &words(&["yes"]), probe, io, signals, warned).await
+    }
+
+    async fn attend_piped(
+        runtime: &ExecFakeRuntime,
+        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        probe: ShellProbe,
+        signals: ScriptedSignals,
+        warned: &mut Vec<u8>,
+    ) -> Result<Outcome, DevError> {
         let io = ExecIo::Piped(PipedStdio {
             stdin: None,
             stdout,
             stderr: Box::new(tokio::io::sink()),
-            kill_on_output_failure: false,
+            unrecorded: None,
         });
-        attend_command(&target, &words(&["yes"]), probe, io, signals).await
+        attend(runtime, io, probe, signals, warned).await
+    }
+
+    async fn attend_tty(
+        runtime: &ExecFakeRuntime,
+        probe: ShellProbe,
+        signals: ScriptedSignals,
+        warned: &mut Vec<u8>,
+    ) -> Result<Outcome, DevError> {
+        attend(runtime, ExecIo::RawTty(None), probe, signals, warned).await
     }
 
     /// An image without a shell recorded nothing, so a reader going away ends
@@ -2402,6 +2684,7 @@ mod tests {
             Box::new(tokio::io::sink()),
             ShellProbe::Present,
             signals,
+            &mut Vec::new(),
         )
         .await;
 
@@ -2418,37 +2701,493 @@ mod tests {
             .holding_until(Arc::new(Notify::new()));
         let signals = ScriptedSignals::after(&[(std::time::Duration::ZERO, libc::SIGTERM)]);
 
+        let mut warned = Vec::new();
+
         let ended = attend_piped(
             &runtime,
             Box::new(tokio::io::sink()),
             ShellProbe::Missing,
             signals,
+            &mut warned,
         )
         .await;
 
         assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
         assert!(!runtime.tried_a_release());
+        assert_eq!(warned, note());
     }
 
-    /// Only a run with no session to hang up asks the runtime to kill the
-    /// command once its output fails; a kill would skip a recorded session's
-    /// traps.
+    /// Only a run with no session to hang up is handed a stop; a stop would
+    /// skip a recorded session's traps.
     #[tokio::test]
-    async fn only_a_shell_less_run_asks_to_be_killed_when_its_output_fails() {
+    async fn only_a_shell_less_run_hands_the_runtime_a_stop() {
         let (workspace, config_path) = workspace_with_config();
-        let recorded = ExecFakeRuntime::running_for(workspace.path(), &config_path);
-        let shell_less =
-            ExecFakeRuntime::running_for(workspace.path(), &config_path).without_a_shell();
+        for (options, stdio) in [
+            (PLAIN, silent_stdio as fn() -> CallerIo),
+            (TTY, silent_terminal),
+        ] {
+            let recorded = ExecFakeRuntime::running_for(workspace.path(), &config_path);
+            let shell_less =
+                ExecFakeRuntime::running_for(workspace.path(), &config_path).without_a_shell();
 
-        run_cargo_test(workspace.path(), &recorded, PLAIN, silent_stdio())
-            .await
-            .unwrap();
-        run_cargo_test(workspace.path(), &shell_less, PLAIN, silent_stdio())
-            .await
-            .unwrap();
+            run_cargo_test(workspace.path(), &recorded, options, stdio())
+                .await
+                .unwrap();
+            run_cargo_test(workspace.path(), &shell_less, options, stdio())
+                .await
+                .unwrap();
 
-        assert_eq!(recorded.kill_on_output_failure_asked(), vec![false]);
-        assert_eq!(shell_less.kill_on_output_failure_asked(), vec![true]);
+            assert_eq!(recorded.unrecorded_runs(), vec![false]);
+            assert_eq!(shell_less.unrecorded_runs(), vec![true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shell_less_tty_whose_reader_went_away_exits_141() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .failing_the_tty_with(|| DevError::HostOutputClosed(broken_pipe()));
+
+        let result = run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal()).await;
+
+        assert_eq!(result.as_ref().ok(), Some(&141), "{result:?}");
+        assert!(!runtime.tried_a_release());
+    }
+
+    fn note() -> Vec<u8> {
+        format!("{LEFT_RUNNING_NOTE}\n").into_bytes()
+    }
+
+    const ZERO: std::time::Duration = std::time::Duration::ZERO;
+    const SIGNAL_AT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn shell_less_holding() -> (TempDir, ExecFakeRuntime) {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .holding_until(Arc::new(Notify::new()));
+        (workspace, runtime)
+    }
+
+    #[tokio::test]
+    async fn a_signal_asks_a_stopping_runtime_to_stop_with_that_signal() {
+        for (tty, signal) in [(false, libc::SIGINT), (true, libc::SIGHUP)] {
+            let (_workspace, runtime) = shell_less_holding();
+            let runtime = runtime.stopping_when_asked();
+            let signals = ScriptedSignals::after(&[(ZERO, signal)]);
+            let mut warned = Vec::new();
+
+            let ended = attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            )
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(signal));
+            assert_eq!(runtime.stops_requested(), vec![signal]);
+            assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+            assert!(!runtime.tried_a_release());
+        }
+    }
+
+    /// `stdout` is where a piped run's output goes; a TTY run has none.
+    async fn attend_either_way(
+        runtime: &ExecFakeRuntime,
+        tty: bool,
+        probe: ShellProbe,
+        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        signals: ScriptedSignals,
+        warned: &mut Vec<u8>,
+    ) -> Result<Outcome, DevError> {
+        if tty {
+            attend_tty(runtime, probe, signals, warned).await
+        } else {
+            attend_piped(runtime, stdout, probe, signals, warned).await
+        }
+    }
+
+    fn sink() -> Box<dyn tokio::io::AsyncWrite + Send + Unpin> {
+        Box::new(tokio::io::sink())
+    }
+
+    /// A stdout whose reader went away.
+    fn closed_stdout() -> Box<dyn tokio::io::AsyncWrite + Send + Unpin> {
+        let (stdout, reader) = capture();
+        drop(reader);
+        stdout
+    }
+
+    /// Attend a shell-less run with no signal.
+    async fn attend_shell_less(
+        runtime: &ExecFakeRuntime,
+        tty: bool,
+        stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        warned: &mut Vec<u8>,
+    ) -> Result<Outcome, DevError> {
+        let signals = ScriptedSignals::after(&[]);
+        attend_either_way(runtime, tty, ShellProbe::Missing, stdout, signals, warned).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runtime_that_cannot_stop_is_given_up_on_at_once_with_the_note() {
+        for tty in [false, true] {
+            let (_workspace, runtime) = shell_less_holding();
+            let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+            let started = tokio::time::Instant::now();
+            let mut warned = Vec::new();
+
+            let ended = bounded_by_twice_the_budget(attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            ))
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+            assert_eq!(started.elapsed(), SIGNAL_AT);
+            assert_eq!(warned, note());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_stop_is_bounded() {
+        for tty in [false, true] {
+            let (_workspace, runtime) = shell_less_holding();
+            let runtime = runtime.never_stopping();
+            let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+            let started = tokio::time::Instant::now();
+            let mut warned = Vec::new();
+
+            let ended = bounded_by_twice_the_budget(attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            ))
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+            assert_eq!(
+                started.elapsed(),
+                SIGNAL_AT + crate::session::RELEASE_BUDGET
+            );
+            assert_eq!(runtime.stops_requested(), vec![libc::SIGTERM]);
+            assert_eq!(warned, note());
+        }
+    }
+
+    /// The command exited on its own while exec waited for the stop, and the
+    /// runtime confirmed the exit it saw, so it is not left running.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_ends_during_the_wait_for_a_stop_gets_no_note() {
+        const EXITS_AT: std::time::Duration = std::time::Duration::from_secs(2);
+        for tty in [false, true] {
+            let (workspace, config_path) = workspace_with_config();
+            let release = Arc::new(Notify::new());
+            let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                .without_a_shell()
+                .holding_until(release.clone())
+                .ignoring_a_stop();
+            let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+            let started = tokio::time::Instant::now();
+            let exits = tokio::spawn(async move {
+                tokio::time::sleep(EXITS_AT).await;
+                release.notify_one();
+            });
+            let mut warned = Vec::new();
+
+            let ended = bounded_by_twice_the_budget(attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            ))
+            .await;
+
+            exits.await.unwrap();
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+            assert_eq!(started.elapsed(), EXITS_AT);
+            assert_eq!(runtime.stops_requested(), vec![libc::SIGTERM]);
+            assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+        }
+    }
+
+    /// A run that resolves `Ok` after a signal, with nothing confirmed, is not
+    /// known to have stopped: the shape of the result is no evidence.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_ok_ending_after_a_signal_still_prints_the_note() {
+        for tty in [false, true] {
+            let (_workspace, runtime) = shell_less_holding();
+            let runtime = runtime.killing_without_seeing_the_exit();
+            let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+            let mut warned = Vec::new();
+
+            let ended = bounded_by_twice_the_budget(attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            ))
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+            assert_eq!(runtime.stops_requested(), vec![libc::SIGTERM]);
+            assert_eq!(warned, note());
+        }
+    }
+
+    /// Signal a held shell-less run whose fake `resolve` makes it end, without
+    /// a confirmation, during the wait for its stop. Returns what was warned.
+    async fn warned_when_resolving_during_the_wait(
+        resolve: fn(ExecFakeRuntime) -> ExecFakeRuntime,
+        tty: bool,
+    ) -> Vec<u8> {
+        let (_workspace, runtime) = shell_less_holding();
+        let runtime = resolve(runtime);
+        let signals = ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGTERM)]);
+        let mut warned = Vec::new();
+
+        let ended = bounded_by_twice_the_budget(attend_either_way(
+            &runtime,
+            tty,
+            ShellProbe::Missing,
+            sink(),
+            signals,
+            &mut warned,
+        ))
+        .await;
+
+        assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+        assert_eq!(runtime.stops_requested(), vec![libc::SIGTERM]);
+        warned
+    }
+
+    /// A signal during start-up, and then the start fails: the command never
+    /// ran, so there is nothing that may still be running to warn about.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_fails_during_the_wait_for_a_stop_gets_no_note() {
+        for tty in [false, true] {
+            let resolve = ExecFakeRuntime::failing_to_start_after_a_stop;
+            let warned = warned_when_resolving_during_the_wait(resolve, tty).await;
+            assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+        }
+    }
+
+    /// Only a start that failed is read from the result: a failure after the
+    /// start, unconfirmed, may have left the command running.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_the_start_during_the_wait_for_a_stop_gets_the_note() {
+        for tty in [false, true] {
+            let resolve = ExecFakeRuntime::failing_after_the_start_on_a_stop;
+            let warned = warned_when_resolving_during_the_wait(resolve, tty).await;
+            assert_eq!(warned, note());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_signal_ends_the_wait_for_a_stop_at_once() {
+        const SECOND_AT: std::time::Duration = std::time::Duration::from_secs(2);
+        for tty in [false, true] {
+            let (_workspace, runtime) = shell_less_holding();
+            let runtime = runtime.never_stopping();
+            let signals =
+                ScriptedSignals::after(&[(SIGNAL_AT, libc::SIGINT), (SECOND_AT, libc::SIGTERM)]);
+            let started = tokio::time::Instant::now();
+            let mut warned = Vec::new();
+
+            let ended = bounded_by_twice_the_budget(attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Missing,
+                sink(),
+                signals,
+                &mut warned,
+            ))
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGINT));
+            assert_eq!(started.elapsed(), SECOND_AT);
+            assert_eq!(warned, note());
+        }
+    }
+
+    async fn reader_gone(runtime: &ExecFakeRuntime, tty: bool, warned: &mut Vec<u8>) -> Outcome {
+        let ended = attend_shell_less(runtime, tty, closed_stdout(), warned).await;
+        ended.unwrap()
+    }
+
+    async fn dev_failed(
+        runtime: &ExecFakeRuntime,
+        tty: bool,
+        warned: &mut Vec<u8>,
+    ) -> Result<Outcome, DevError> {
+        let stdout = Box::new(crate::runtime::fake_daemon::FailingWrites(
+            std::io::ErrorKind::StorageFull,
+        ));
+        attend_shell_less(runtime, tty, stdout, warned).await
+    }
+
+    /// A shell-less runtime whose TTY fails with `tty_failure`, or whose piped
+    /// run prints a line for the caller's stdout to fail on.
+    fn shell_less_failing(
+        workspace: &Path,
+        config_path: &Path,
+        tty: bool,
+        tty_failure: fn() -> DevError,
+    ) -> ExecFakeRuntime {
+        let runtime = ExecFakeRuntime::running_for(workspace, config_path).without_a_shell();
+        if tty {
+            runtime.failing_the_tty_with(tty_failure)
+        } else {
+            runtime.printing(b"y\n", b"", 0)
+        }
+    }
+
+    fn reader_went_away() -> DevError {
+        DevError::HostOutputClosed(broken_pipe())
+    }
+
+    fn dev_io_failure() -> DevError {
+        DevError::Io(broken_pipe())
+    }
+
+    #[tokio::test]
+    async fn a_reader_gone_run_the_runtime_did_not_stop_prints_the_note() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = shell_less_failing(workspace.path(), &config_path, tty, reader_went_away);
+            let mut warned = Vec::new();
+
+            let outcome = reader_gone(&runtime, tty, &mut warned).await;
+
+            assert_eq!(outcome, Outcome::OutputClosed);
+            assert_eq!(warned, note());
+            assert!(!runtime.tried_a_release());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dev_failure_the_runtime_did_not_stop_prints_the_note() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = shell_less_failing(workspace.path(), &config_path, tty, dev_io_failure);
+            let mut warned = Vec::new();
+
+            let ended = dev_failed(&runtime, tty, &mut warned).await;
+
+            assert!(matches!(ended, Err(DevError::Io(_))), "{ended:?}");
+            assert_eq!(warned, note());
+            assert!(!runtime.tried_a_release());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_the_runtime_stopped_itself_prints_no_note() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = shell_less_failing(workspace.path(), &config_path, tty, reader_went_away)
+                .stopping_itself_when_it_fails();
+            let mut warned = Vec::new();
+            let outcome = reader_gone(&runtime, tty, &mut warned).await;
+            assert_eq!(outcome, Outcome::OutputClosed);
+            assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+
+            let runtime = shell_less_failing(workspace.path(), &config_path, tty, dev_io_failure)
+                .stopping_itself_when_it_fails();
+            let mut warned = Vec::new();
+            let ended = dev_failed(&runtime, tty, &mut warned).await;
+            assert!(matches!(ended, Err(DevError::Io(_))), "{ended:?}");
+            assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shell_less_run_that_exits_prints_nothing_and_is_never_asked_to_stop() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                .without_a_shell()
+                .stopping_when_asked()
+                .printing(b"", b"", 3);
+            let mut warned = Vec::new();
+
+            let ended = attend_shell_less(&runtime, tty, sink(), &mut warned).await;
+
+            assert_eq!(ended.unwrap(), Outcome::Finished(3));
+            assert!(warned.is_empty());
+            assert!(runtime.stops_requested().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_run_is_never_handed_a_stop() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                .stopping_when_asked()
+                .holding_until(Arc::new(Notify::new()))
+                .recording_its_session();
+            let signals = ScriptedSignals::after(&[(ZERO, libc::SIGTERM)]);
+            let mut warned = Vec::new();
+
+            let ended = attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Present,
+                sink(),
+                signals,
+                &mut warned,
+            )
+            .await;
+
+            assert_eq!(ended.unwrap(), Outcome::Signalled(libc::SIGTERM));
+            assert!(runtime.stops_requested().is_empty());
+            assert!(runtime.hung_up_the_recorded_session());
+            assert!(warned.is_empty());
+            assert_eq!(runtime.unrecorded_runs(), vec![false]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_run_whose_reader_went_away_prints_no_note() {
+        let (workspace, config_path) = workspace_with_config();
+        for tty in [false, true] {
+            let runtime = if tty {
+                ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                    .failing_the_tty_with(|| DevError::HostOutputClosed(broken_pipe()))
+            } else {
+                ExecFakeRuntime::running_for(workspace.path(), &config_path)
+                    .printing(b"y\n", b"", 0)
+            };
+            let mut warned = Vec::new();
+            let signals = ScriptedSignals::after(&[]);
+            let outcome = attend_either_way(
+                &runtime,
+                tty,
+                ShellProbe::Present,
+                closed_stdout(),
+                signals,
+                &mut warned,
+            )
+            .await;
+
+            assert_eq!(outcome.unwrap(), Outcome::OutputClosed);
+            assert!(warned.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2525,9 +3264,82 @@ mod tests {
                 "{message}"
             );
             assert_eq!(exit_status(result), 125);
+            assert!(!runtime.tried_a_release());
             let execs = runtime.piped_commands();
             assert_eq!(execs.len(), 1, "interactive: {}", options.interactive);
             assert_eq!(execs[0].0[0], "/bin/sh");
         }
+    }
+
+    const REFUSED_BEFORE_THE_START: &str = "exec refused before the start";
+
+    #[tokio::test]
+    async fn a_run_refused_before_its_start_exits_125_without_a_release() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .recording_its_session()
+            .refusing_before_the_start();
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, silent_stdio()).await;
+
+        let printed = format!("{:?}", result.as_ref().expect_err("a dev failure"));
+        let bare = format!(
+            "{:?}",
+            anyhow::Error::from(DevError::Runtime(REFUSED_BEFORE_THE_START.into()))
+        );
+        assert_eq!(printed, bare);
+        assert_eq!(exit_status(result), 125);
+        assert!(!runtime.tried_a_release());
+    }
+
+    #[tokio::test]
+    async fn a_tty_refused_before_its_start_is_not_released() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .recording_its_session()
+            .failing_the_tty_with(|| {
+                DevError::not_started(DevError::Runtime(REFUSED_BEFORE_THE_START.into()))
+            });
+
+        let result = run_cargo_test(workspace.path(), &runtime, TTY, silent_terminal()).await;
+
+        assert_eq!(exit_status(result), 125);
+        assert!(!runtime.tried_a_release());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_failed_after_its_start_is_still_released() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .recording_its_session()
+            .refusing_the_exec();
+
+        let result = run_cargo_test(workspace.path(), &runtime, PLAIN, silent_stdio()).await;
+
+        assert_eq!(exit_status(result), 125);
+        assert!(runtime.hung_up_the_recorded_session());
+    }
+
+    #[tokio::test]
+    async fn a_shell_less_run_refused_before_its_start_gets_no_note() {
+        let (workspace, config_path) = workspace_with_config();
+        let runtime = ExecFakeRuntime::running_for(workspace.path(), &config_path)
+            .without_a_shell()
+            .refusing_before_the_start();
+        let mut warned = Vec::new();
+
+        let ended = attend_piped(
+            &runtime,
+            Box::new(tokio::io::sink()),
+            ShellProbe::Missing,
+            ScriptedSignals::after(&[]),
+            &mut warned,
+        )
+        .await;
+
+        assert!(ended.is_err(), "{ended:?}");
+        assert!(warned.is_empty(), "{}", String::from_utf8_lossy(&warned));
+        assert!(!runtime.tried_a_release());
+        assert!(runtime.stops_requested().is_empty());
     }
 }
