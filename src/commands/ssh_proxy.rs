@@ -400,6 +400,7 @@ mod tests {
                     state,
                     labels: workspace_labels(workspace, None).into_iter().collect(),
                     image: "ubuntu:24.04".to_string(),
+                    ports: Vec::new(),
                 }],
                 container_env: Vec::new(),
                 sshd_stdout: Vec::new(),

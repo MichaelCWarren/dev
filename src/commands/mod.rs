@@ -16,6 +16,7 @@ pub mod shell;
 pub mod ssh;
 pub mod ssh_proxy;
 pub mod status;
+pub mod status_ports;
 pub mod status_runtime;
 pub mod up;
 pub mod vscode;

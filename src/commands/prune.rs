@@ -299,6 +299,7 @@ mod tests {
                 state: ContainerState::Stopped,
                 labels: HashMap::new(),
                 image: image.to_string(),
+                ports: Vec::new(),
             });
             self
         }

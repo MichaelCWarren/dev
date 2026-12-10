@@ -21,7 +21,8 @@ use crate::runtime::terminal_relay::{
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-    ExecResult, ImageMetadata, PipedStdio, UnrecordedRun, WorkspaceMount, env_assignments,
+    ExecResult, ImageMetadata, PipedStdio, PortMapping, UnrecordedRun, WorkspaceMount,
+    env_assignments,
 };
 use crate::util::process::watch_signal;
 
@@ -2248,6 +2249,18 @@ fn init_process_argv(entrypoint: Option<&[String]>) -> (String, Vec<String>) {
     (executable, argv)
 }
 
+/// The TCP ports a container's configuration publishes on the host.
+fn published_tcp_ports(published: &[PublishPort]) -> Vec<PortMapping> {
+    published
+        .iter()
+        .filter(|p| p.protocol == "tcp")
+        .map(|p| PortMapping {
+            host: p.host_port,
+            container: p.container_port,
+        })
+        .collect()
+}
+
 fn to_apple_config(
     config: &ContainerConfig,
     image: ImageDescription,
@@ -2636,6 +2649,7 @@ impl ContainerRuntime for AppleRuntime {
                 state,
                 labels: snapshot.configuration.labels.clone(),
                 image: snapshot.configuration.image.reference.clone(),
+                ports: published_tcp_ports(&snapshot.configuration.published_ports),
             })
         })
     }
@@ -2669,6 +2683,7 @@ impl ContainerRuntime for AppleRuntime {
                         state,
                         labels: snap.configuration.labels.clone(),
                         image: snap.configuration.image.reference.clone(),
+                        ports: published_tcp_ports(&snap.configuration.published_ports),
                     });
                 }
             }
@@ -2783,6 +2798,26 @@ impl ContainerRuntime for AppleRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_published_tcp_ports_are_reported() {
+        let publish = |host_port, container_port, protocol: &str| super::PublishPort {
+            host_port,
+            container_port,
+            protocol: protocol.to_string(),
+        };
+
+        let ports =
+            super::published_tcp_ports(&[publish(8080, 80, "tcp"), publish(5353, 53, "udp")]);
+
+        assert_eq!(
+            ports,
+            vec![super::PortMapping {
+                host: 8080,
+                container: 80
+            }]
+        );
+    }
+
     /// The init process argv mirrors Docker's Entrypoint + Cmd: the chain
     /// first, then the keep-alive, so `exec "$@"` wrappers keep the container up.
     #[test]

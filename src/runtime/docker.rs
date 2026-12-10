@@ -20,7 +20,7 @@ use crate::runtime::terminal_relay::{
 };
 use crate::runtime::{
     AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
-    ExecResult, ImageInfo, ImageMetadata, PipedStdio, UnrecordedRun, env_assignments,
+    ExecResult, ImageInfo, ImageMetadata, PipedStdio, PortMapping, UnrecordedRun, env_assignments,
 };
 
 /// The raw stream half of a started exec, as bollard hands it back.
@@ -1306,12 +1306,19 @@ impl BollardRuntime {
             .trim_start_matches('/')
             .to_string();
 
+        let ports = resp
+            .network_settings
+            .and_then(|n| n.ports)
+            .map(|map| ports_from_port_map(&map))
+            .unwrap_or_default();
+
         Ok(ContainerInfo {
             id: resp.id.unwrap_or_default(),
             name,
             state,
             labels,
             image,
+            ports,
         })
     }
 
@@ -1351,6 +1358,7 @@ impl BollardRuntime {
                 state,
                 labels: c.labels.unwrap_or_default(),
                 image: c.image.unwrap_or_default(),
+                ports: ports_from_summaries(c.ports.as_deref().unwrap_or_default()),
             });
         }
 
@@ -1778,10 +1786,114 @@ impl ContainerRuntime for DockerRuntime {
     }
 }
 
+/// The published TCP ports in a container list entry.
+fn ports_from_summaries(summaries: &[bollard::models::PortSummary]) -> Vec<PortMapping> {
+    sorted_unique(
+        summaries
+            .iter()
+            .filter(|p| p.typ == Some(bollard::models::PortSummaryTypeEnum::TCP))
+            .filter_map(|p| {
+                Some(PortMapping {
+                    host: p.public_port?,
+                    container: p.private_port,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The published TCP ports in an inspect's `NetworkSettings.Ports`, keyed `"3000/tcp"`.
+fn ports_from_port_map(map: &bollard::models::PortMap) -> Vec<PortMapping> {
+    let mut ports = Vec::new();
+    for (key, bindings) in map {
+        let Some(container) = key.strip_suffix("/tcp").and_then(|port| port.parse().ok()) else {
+            continue;
+        };
+        for binding in bindings.iter().flatten() {
+            if let Some(host) = binding.host_port.as_deref().and_then(|p| p.parse().ok()) {
+                ports.push(PortMapping { host, container });
+            }
+        }
+    }
+    sorted_unique(ports)
+}
+
+/// Docker lists a port once per host address it binds (IPv4 and IPv6 alike).
+fn sorted_unique(mut ports: Vec<PortMapping>) -> Vec<PortMapping> {
+    ports.sort_by_key(|p| (p.host, p.container));
+    ports.dedup();
+    ports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::WorkspaceMount;
+
+    fn summary(
+        public: Option<u16>,
+        private: u16,
+        typ: bollard::models::PortSummaryTypeEnum,
+    ) -> bollard::models::PortSummary {
+        bollard::models::PortSummary {
+            ip: Some("0.0.0.0".to_string()),
+            private_port: private,
+            public_port: public,
+            typ: Some(typ),
+        }
+    }
+
+    /// Docker lists a published port once per host address, and an exposed
+    /// but unpublished port with no public side at all.
+    #[test]
+    fn a_list_entry_yields_each_published_tcp_port_once() {
+        use bollard::models::PortSummaryTypeEnum::{TCP, UDP};
+        let summaries = [
+            summary(Some(8080), 80, TCP),
+            summary(Some(3000), 3000, TCP),
+            summary(Some(3000), 3000, TCP),
+            summary(None, 9000, TCP),
+            summary(Some(5353), 53, UDP),
+        ];
+
+        assert_eq!(
+            ports_from_summaries(&summaries),
+            vec![
+                PortMapping {
+                    host: 3000,
+                    container: 3000
+                },
+                PortMapping {
+                    host: 8080,
+                    container: 80
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inspect_port_map_yields_each_published_tcp_port_once() {
+        let binding = |port: &str| bollard::models::PortBinding {
+            host_ip: Some("127.0.0.1".to_string()),
+            host_port: Some(port.to_string()),
+        };
+        let map: bollard::models::PortMap = HashMap::from([
+            (
+                "80/tcp".to_string(),
+                Some(vec![binding("8080"), binding("8080")]),
+            ),
+            ("9000/tcp".to_string(), None),
+            ("53/udp".to_string(), Some(vec![binding("5353")])),
+        ]);
+
+        assert_eq!(
+            ports_from_port_map(&map),
+            vec![PortMapping {
+                host: 8080,
+                container: 80
+            }]
+        );
+    }
 
     fn container_config(workspace_folder: Option<&str>) -> ContainerConfig {
         ContainerConfig {

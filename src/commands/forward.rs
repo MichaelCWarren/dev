@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 
 use crate::runtime::{ContainerRuntime, ContainerState, detect_runtime};
 use crate::util::naming::workspace_hash;
-use crate::util::paths::dev_home;
+use crate::util::paths::{DevHome, dev_home};
 use crate::util::process::{is_process_alive, kill_and_wait};
 use crate::util::workspace_labels;
 
@@ -66,7 +66,7 @@ fn parse_port_spec(spec: &str) -> anyhow::Result<(u16, u16)> {
 
 // --- PID file helpers ---
 
-fn forward_dir() -> std::path::PathBuf {
+fn forward_dir() -> PathBuf {
     dev_home().join("forward")
 }
 
@@ -126,68 +126,75 @@ fn remove_keepalive(workspace: &Path, host_port: u16) {
     let _ = std::fs::remove_file(keepalive_file_path(workspace, host_port));
 }
 
-/// Collect active port entries (with custom names) for this workspace.
-pub(crate) fn active_entries_for_workspace(workspace: &Path) -> Vec<crate::caddy::PortEntry> {
-    let dir = forward_dir();
-    let prefix = workspace_hash(workspace);
-    let mut entries = Vec::new();
+/// A `dev forward -d` daemon whose pid is still alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveForwarder {
+    pub host_port: u16,
+    pub pid: u32,
+}
 
-    let dir_entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => return entries,
+/// This workspace's forwarder pid files in `dir`, as (host port, path).
+/// A missing directory means no forwarder was ever started.
+fn pid_files_in(dir: &Path, workspace: &Path) -> std::io::Result<Vec<(u16, PathBuf)>> {
+    let dir_entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-
-    for entry in dir_entries.flatten() {
+    let prefix = format!("{}-", workspace_hash(workspace));
+    let mut files = Vec::new();
+    for entry in dir_entries {
+        let entry = entry?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(&prefix) || !name.ends_with(".pid") {
-            continue;
-        }
-        let middle = &name[prefix.len() + 1..name.len() - 4];
-        if let Ok(port) = middle.parse::<u16>()
-            && let Ok(pid) = read_pid_file(&entry.path())
-            && is_process_alive(pid)
-        {
-            entries.push(crate::caddy::PortEntry {
-                port,
-                custom_name: load_custom_name(workspace, port),
-                keepalive: load_keepalive(workspace, port),
-            });
+        let port = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(".pid"))
+            .and_then(|port| port.parse::<u16>().ok());
+        if let Some(port) = port {
+            files.push((port, entry.path()));
         }
     }
+    files.sort_by_key(|(port, _)| *port);
+    Ok(files)
+}
 
-    entries
+fn live_forwarders_at(dir: &Path, workspace: &Path) -> std::io::Result<Vec<LiveForwarder>> {
+    Ok(pid_files_in(dir, workspace)?
+        .into_iter()
+        .filter_map(|(host_port, path)| {
+            let pid = read_pid_file(&path).ok()?;
+            is_process_alive(pid).then_some(LiveForwarder { host_port, pid })
+        })
+        .collect())
+}
+
+/// This workspace's running forwarders, sorted by host port.
+pub(crate) fn live_forwarders_in(
+    home: &DevHome,
+    workspace: &Path,
+) -> std::io::Result<Vec<LiveForwarder>> {
+    live_forwarders_at(&home.forward_dir(), workspace)
+}
+
+/// Collect active port entries (with custom names) for this workspace.
+pub(crate) fn active_entries_for_workspace(workspace: &Path) -> Vec<crate::caddy::PortEntry> {
+    live_forwarders_at(&forward_dir(), workspace)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|forwarder| crate::caddy::PortEntry {
+            port: forwarder.host_port,
+            custom_name: load_custom_name(workspace, forwarder.host_port),
+            keepalive: load_keepalive(workspace, forwarder.host_port),
+        })
+        .collect()
 }
 
 // --- Modes ---
 
 fn list_forwarders(workspace: &Path) -> anyhow::Result<()> {
-    let dir = forward_dir();
-    if !dir.is_dir() {
-        eprintln!("No active forwarders.");
-        return Ok(());
-    }
-
-    let prefix = workspace_hash(workspace);
     let mut found = false;
-
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-
-        if !name.starts_with(&prefix) || !name.ends_with(".pid") {
-            continue;
-        }
-
-        // Extract port from filename: {hash}-{port}.pid
-        let middle = &name[prefix.len() + 1..name.len() - 4];
-        let port: u16 = match middle.parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let path = entry.path();
+    for (port, path) in pid_files_in(&forward_dir(), workspace)? {
         match read_pid_file(&path) {
             Ok(pid) if is_process_alive(pid) => {
                 if !found {
@@ -450,8 +457,55 @@ async fn handle_connection(
 
 #[cfg(test)]
 mod tests {
-    use super::relay_script;
+    use super::{LiveForwarder, live_forwarders_in, relay_script};
     use crate::session::HostIdentity;
+    use crate::util::naming::workspace_hash;
+    use crate::util::paths::DevHome;
+    use std::path::Path;
+
+    fn write_pid_file(home: &DevHome, name: &str, pid: u32) {
+        std::fs::create_dir_all(home.forward_dir()).unwrap();
+        std::fs::write(home.forward_dir().join(name), pid.to_string()).unwrap();
+    }
+
+    /// A pid nothing owns any more: a child that exited and was reaped.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn only_this_workspaces_live_forwarders_are_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let home = DevHome::at(root.path());
+        let workspace = Path::new("/work/myapp");
+        let hash = workspace_hash(workspace);
+        let other = workspace_hash(Path::new("/work/other"));
+        let alive = std::process::id();
+
+        write_pid_file(&home, &format!("{hash}-8080.pid"), alive);
+        write_pid_file(&home, &format!("{hash}-3000.pid"), alive);
+        write_pid_file(&home, &format!("{hash}-4000.pid"), dead_pid());
+        write_pid_file(&home, &format!("{other}-5000.pid"), alive);
+        write_pid_file(&home, &format!("{hash}.pid"), alive);
+        std::fs::write(home.forward_dir().join(format!("{hash}-3000.name")), "x").unwrap();
+
+        assert_eq!(
+            live_forwarders_in(&home, workspace).unwrap(),
+            vec![
+                LiveForwarder {
+                    host_port: 3000,
+                    pid: alive
+                },
+                LiveForwarder {
+                    host_port: 8080,
+                    pid: alive
+                },
+            ]
+        );
+    }
 
     fn host() -> HostIdentity {
         HostIdentity {

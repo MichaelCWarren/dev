@@ -1753,6 +1753,7 @@ mod tests {
             state: ContainerState::Running,
             labels: HashMap::new(),
             image: image.to_string(),
+            ports: Vec::new(),
         }
     }
 

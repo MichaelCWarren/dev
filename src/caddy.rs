@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::util::paths::dev_home;
+use crate::util::paths::{DevHome, dev_home};
 use crate::util::process::wait_bounded;
 
 const TLD: &str = "test";
@@ -66,7 +66,7 @@ pub fn qualify_hostname(name: &str) -> String {
 }
 
 /// A single port→hostname mapping.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteEntry {
     pub hostname: String,
     pub host_port: u16,
@@ -80,16 +80,13 @@ pub struct PortEntry {
     pub keepalive: Option<String>,
 }
 
-/// Write the Caddy config fragment for a project.
+/// The Caddy config fragment for a project, and the routes it declares.
 ///
 /// Each forwarded port gets its own subdomain:
 ///   - First port:  `myapp.test` → `127.0.0.1:3000`
 ///   - Extra ports: `myapp-8080.test` → `127.0.0.1:8080`
 ///   - Custom name: `admin.myapp.test` → `127.0.0.1:8080` (via --name)
-fn write_site_config(app_name: &str, ports: &[PortEntry]) -> anyhow::Result<Vec<SiteEntry>> {
-    let sites_dir = caddy_dir().join("sites");
-    std::fs::create_dir_all(&sites_dir)?;
-
+fn site_config(app_name: &str, ports: &[PortEntry]) -> (String, Vec<SiteEntry>) {
     let mut entries = Vec::new();
     let mut config = String::new();
 
@@ -104,10 +101,10 @@ fn write_site_config(app_name: &str, ports: &[PortEntry]) -> anyhow::Result<Vec<
 
         let proxy_block = match &entry.keepalive {
             Some(k) => format!(
-                "    reverse_proxy 127.0.0.1:{} {{\n        transport http {{\n            keepalive {}\n        }}\n    }}\n",
+                "    {PROXY_PREFIX}{} {{\n        transport http {{\n            keepalive {}\n        }}\n    }}\n",
                 entry.port, k
             ),
-            None => format!("    reverse_proxy 127.0.0.1:{}\n", entry.port),
+            None => format!("    {PROXY_PREFIX}{}\n", entry.port),
         };
         config.push_str(&format!(
             "{hostname} {{\n    tls internal\n{proxy_block}}}\n\n"
@@ -119,8 +116,59 @@ fn write_site_config(app_name: &str, ports: &[PortEntry]) -> anyhow::Result<Vec<
         });
     }
 
+    (config, entries)
+}
+
+/// How every route in a fragment names its upstream.
+const PROXY_PREFIX: &str = "reverse_proxy 127.0.0.1:";
+
+/// Read back the routes in a fragment [`site_config`] wrote. A site block
+/// opens at column 0; its upstream port is on the first `reverse_proxy` line.
+fn parse_site_config(config: &str) -> Vec<SiteEntry> {
+    let mut entries = Vec::new();
+    let mut hostname = None;
+    for line in config.lines() {
+        if !line.starts_with(char::is_whitespace)
+            && let Some(site) = line.strip_suffix(" {")
+        {
+            hostname = Some(site.to_string());
+        } else if let Some(upstream) = line.trim_start().strip_prefix(PROXY_PREFIX)
+            && let Ok(host_port) = upstream.trim_end_matches(" {").parse()
+            && let Some(hostname) = hostname.take()
+        {
+            entries.push(SiteEntry {
+                hostname,
+                host_port,
+            });
+        }
+    }
+    entries
+}
+
+/// Write the Caddy config fragment for a project.
+fn write_site_config(app_name: &str, ports: &[PortEntry]) -> anyhow::Result<Vec<SiteEntry>> {
+    let sites_dir = caddy_dir().join("sites");
+    std::fs::create_dir_all(&sites_dir)?;
+    let (config, entries) = site_config(app_name, ports);
     std::fs::write(site_config_path(app_name), &config)?;
     Ok(entries)
+}
+
+/// The `.test` routes Caddy was last told to serve for this workspace. A
+/// workspace with no fragment has none: nothing is forwarded, or `dev down`
+/// took them away.
+pub(crate) fn registered_routes_in(
+    home: &DevHome,
+    workspace: &Path,
+) -> std::io::Result<Vec<SiteEntry>> {
+    let path = home
+        .caddy_sites_dir()
+        .join(format!("{}.caddy", app_name_from_workspace(workspace)));
+    match std::fs::read_to_string(path) {
+        Ok(config) => Ok(parse_site_config(&config)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove a project's Caddy config fragment.
@@ -346,6 +394,67 @@ mod tests {
             "suggest.chuckos.test"
         );
         assert_eq!(qualify_hostname(" Api.ChuckOS.test "), "api.chuckos.test");
+    }
+
+    /// `dev status` reads routes back from the fragment, so the reader has to
+    /// keep up with every shape the writer produces.
+    #[test]
+    fn a_fragment_reads_back_as_the_routes_it_was_written_from() {
+        let ports = [
+            PortEntry {
+                port: 3000,
+                custom_name: None,
+                keepalive: None,
+            },
+            PortEntry {
+                port: 5163,
+                custom_name: Some("api.myapp.test".to_string()),
+                keepalive: Some("4s".to_string()),
+            },
+            PortEntry {
+                port: 8080,
+                custom_name: None,
+                keepalive: None,
+            },
+        ];
+        let (config, entries) = site_config("myapp", &ports);
+
+        assert_eq!(parse_site_config(&config), entries);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.hostname.as_str())
+                .collect::<Vec<_>>(),
+            ["myapp.test", "api.myapp.test", "myapp-8080.test"]
+        );
+    }
+
+    #[test]
+    fn a_workspace_without_a_fragment_has_no_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let routes =
+            registered_routes_in(&DevHome::at(home.path()), &home.path().join("myapp")).unwrap();
+        assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn routes_are_read_from_the_workspace_folders_fragment() {
+        let home = tempfile::tempdir().unwrap();
+        let dev_home = DevHome::at(home.path());
+        std::fs::create_dir_all(dev_home.caddy_sites_dir()).unwrap();
+        let (config, entries) = site_config(
+            "my-app",
+            &[PortEntry {
+                port: 3000,
+                custom_name: None,
+                keepalive: None,
+            }],
+        );
+        std::fs::write(dev_home.caddy_sites_dir().join("my-app.caddy"), config).unwrap();
+
+        let routes = registered_routes_in(&dev_home, &home.path().join("My_App")).unwrap();
+
+        assert_eq!(routes, entries);
     }
 
     #[test]

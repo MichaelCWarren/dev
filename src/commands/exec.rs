@@ -853,6 +853,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     image: "ubuntu:24.04".to_string(),
+                    ports: Vec::new(),
                 }],
                 execs: Arc::new(Mutex::new(Vec::new())),
                 without_a_shell: false,

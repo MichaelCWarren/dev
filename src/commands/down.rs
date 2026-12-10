@@ -409,6 +409,7 @@ mod tests {
                 state,
                 labels: HashMap::new(),
                 image: "fake/image:latest".to_string(),
+                ports: Vec::new(),
             }))
         }
 
@@ -423,6 +424,7 @@ mod tests {
                     state: ContainerState::Running,
                     labels: HashMap::new(),
                     image: "fake/image:latest".to_string(),
+                    ports: Vec::new(),
                 },
                 ContainerInfo {
                     id: "2222".to_string(),
@@ -430,6 +432,7 @@ mod tests {
                     state: ContainerState::Running,
                     labels: HashMap::new(),
                     image: "fake/image:latest".to_string(),
+                    ports: Vec::new(),
                 },
             ];
             as_fut(Ok(if self.no_containers { Vec::new() } else { info }))

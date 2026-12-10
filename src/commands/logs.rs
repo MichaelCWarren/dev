@@ -164,6 +164,7 @@ mod tests {
                         state: ContainerState::Running,
                         labels: HashMap::new(),
                         image: "ubuntu:24.04".to_string(),
+                        ports: Vec::new(),
                     })
                     .collect(),
                 logs: HashMap::new(),

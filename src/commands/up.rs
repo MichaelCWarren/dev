@@ -4712,6 +4712,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 image: "ubuntu:24.04".to_string(),
+                ports: Vec::new(),
             });
             self
         }
@@ -4725,6 +4726,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 image: "ubuntu:24.04".to_string(),
+                ports: Vec::new(),
             });
             self
         }
@@ -4748,6 +4750,7 @@ mod tests {
                 state,
                 labels: workspace_labels(workspace, None).into_iter().collect(),
                 image: "ubuntu:24.04".to_string(),
+                ports: Vec::new(),
             });
             self
         }
@@ -4797,6 +4800,7 @@ mod tests {
                     state: ContainerState::Stopped,
                     labels: config.labels.clone(),
                     image: config.image.clone(),
+                    ports: Vec::new(),
                 });
                 *capture.lock().unwrap() = Some(config);
                 Ok(created_id)
@@ -9016,6 +9020,7 @@ mod tests {
             state: ContainerState::Running,
             labels: HashMap::new(),
             image: "ubuntu:24.04".to_string(),
+            ports: Vec::new(),
         }
     }
 

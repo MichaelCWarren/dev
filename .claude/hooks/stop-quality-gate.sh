@@ -8,8 +8,13 @@ CHANGED=$(git diff --name-only --diff-filter=ACM HEAD 2>/dev/null)
 ERRORS=""
 
 # 1. Secret detection (changed files only)
+# Scanning the whole tree trips on build output (dependency .rmeta files carry test tokens).
+# Untracked files are included because `git diff HEAD` never lists a new file.
 if command -v gitleaks &>/dev/null; then
-  SECRETS=$(gitleaks detect --no-git --source=. --verbose 2>&1 | grep -E "Secret|Finding")
+  SECRETS=$( { echo "$CHANGED"; git ls-files --others --exclude-standard; } | sort -u |
+    while IFS= read -r f; do
+      [ -f "$f" ] && gitleaks detect --no-git --source="$f" --verbose 2>&1 | grep -E "Secret|Finding"
+    done)
   [ -n "$SECRETS" ] && ERRORS="$ERRORS\n## 🔑 Secrets Detected\n$SECRETS"
 fi
 

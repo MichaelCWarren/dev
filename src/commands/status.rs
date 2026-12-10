@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::cmux::{Cmux, SESSION_PILL_STYLE, SHELL_KEY};
 use crate::commands::shell::{SessionPill, session_pill_action};
-use crate::commands::status_runtime;
+use crate::commands::{status_ports, status_runtime};
 use crate::devcontainer::DevcontainerConfig;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::runtime::{ContainerInfo, ContainerRuntime, ContainerState, detect_runtime};
@@ -61,6 +61,9 @@ pub async fn run(
         Err(status_runtime::Interrupted(signal)) => exit_as_signalled(signal),
     };
 
+    let (ports, port_warnings) = status_ports::build_report(&dev_home, workspace, &containers);
+    crate::commands::print_warnings(&mut std::io::stderr(), port_warnings);
+
     if json {
         let items: Vec<serde_json::Value> = containers
             .iter()
@@ -69,12 +72,15 @@ pub async fn run(
             .collect();
         let output = serde_json::json!({
             "containers": items,
+            "ports": ports.ports_json(),
+            "urls": ports.urls_json(),
             "runtime": report.to_json(),
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else if containers.is_empty() {
         println!("No containers running for this workspace.");
         println!("Use `dev up` to start a container for this workspace.");
+        print!("{}", ports.render());
         print!("{}", report.render());
     } else {
         println!("{:<30} {:<12} IMAGE", "NAME", "STATE");
@@ -87,6 +93,7 @@ pub async fn run(
             );
         }
         print_sessions(&containers, &sessions);
+        print!("{}", ports.render());
         print!("{}", report.render());
     }
 
@@ -423,6 +430,7 @@ mod tests {
             state,
             labels: HashMap::new(),
             image: "ubuntu:24.04".to_string(),
+            ports: Vec::new(),
         }
     }
 

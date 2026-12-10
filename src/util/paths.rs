@@ -233,6 +233,16 @@ impl DevHome {
     pub fn ssh_alias_file(&self, workspace_hash: &str) -> PathBuf {
         self.ssh_alias_dir().join(workspace_hash)
     }
+
+    /// Where `dev forward -d` keeps its pid files, `~/.dev/forward/`.
+    pub fn forward_dir(&self) -> PathBuf {
+        self.root.join("forward")
+    }
+
+    /// The per-project Caddy fragments, `~/.dev/caddy/sites/`.
+    pub fn caddy_sites_dir(&self) -> PathBuf {
+        self.root.join("caddy").join("sites")
+    }
 }
 
 /// VS Code remote-containers configs directory.
