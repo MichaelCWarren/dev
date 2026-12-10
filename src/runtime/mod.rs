@@ -232,7 +232,7 @@ pub struct TmpfsMount {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMapping {
     pub host: u16,
     pub container: u16,
@@ -253,6 +253,9 @@ pub struct ContainerInfo {
     pub state: ContainerState,
     pub labels: HashMap<String, String>,
     pub image: String,
+    /// TCP ports the runtime publishes on the host. Docker and Podman report
+    /// these only while the container runs.
+    pub ports: Vec<PortMapping>,
 }
 
 /// A locally stored image: the tags that reference it.

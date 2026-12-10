@@ -497,6 +497,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     image: "ubuntu:24.04".to_string(),
+                    ports: Vec::new(),
                 }],
                 sessions: Arc::new(Mutex::new(Vec::new())),
                 execs: Arc::new(Mutex::new(Vec::new())),
