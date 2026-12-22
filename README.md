@@ -82,6 +82,20 @@ dev new --template rust                   # by template id
 the full config is composed at build/run time. `--template` takes the short id from the `ID`
 column of `dev list templates`, not a fully qualified OCI reference.
 
+### Git worktrees
+
+`dev exec` and `dev shell` run from the worktree's top folder use the worktree's own container
+when one is running, and otherwise the main checkout's, starting in the worktree's folder. The
+config and secrets are then the main checkout's too. That container has to see the worktree:
+one inside the main checkout, such as `.worktrees/fix`, comes with the checkout's mount, and
+one elsewhere needs a mount at its host path. `dev up` in a worktree still gives it a container
+of its own.
+
+Git works in there only if the worktree's link to the main checkout resolves inside the
+container. Mount the checkout at its host path (`"workspaceFolder": "${localWorkspaceFolder}"`),
+or, for a worktree inside the checkout, create it with `git worktree add --relative-paths`,
+which needs git 2.48 or later on the host and in the container.
+
 ## Bringing a container up with `dev up`
 
 `dev up` resolves the effective config (merging the layers below), builds the derived image if features have changed, creates and starts the container, runs lifecycle hooks, and prints `Container '<name>' is ready.`

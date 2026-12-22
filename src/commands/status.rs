@@ -9,6 +9,7 @@ use crate::runtime::{ContainerInfo, ContainerRuntime, ContainerState, detect_run
 use crate::session::{self, SessionMarker};
 use crate::util::paths::DevHome;
 use crate::util::process::exit_as_signalled;
+use crate::util::workspace::main_checkout;
 use crate::util::{find_config_source, workspace_folder_name, workspace_labels};
 
 pub async fn run(
@@ -143,8 +144,10 @@ fn listed(sessions: &ContainerSessions) -> &[(SessionMarker, bool)] {
 
 /// The read the pill decides from: the running container's session list, or,
 /// when this workspace has no running container, evidence of zero live
-/// shells. `None` is a read that failed.
+/// shells. `None` is a read that failed, or a git worktree with no container
+/// of its own, whose shells may be in its main checkout's.
 fn pill_evidence<'a>(
+    workspace: &Path,
     containers: &[ContainerInfo],
     sessions: &'a [ContainerSessions],
 ) -> Option<&'a [(SessionMarker, bool)]> {
@@ -154,7 +157,7 @@ fn pill_evidence<'a>(
         .find(|(c, _)| c.state == ContainerState::Running)
     {
         Some((_, sessions)) => sessions.as_deref().ok(),
-        None => Some(&[]),
+        None => main_checkout(workspace).is_none().then_some(&[]),
     }
 }
 
@@ -182,7 +185,7 @@ async fn repaint_session_pill(
         return;
     }
     match session_pill_action(
-        pill_evidence(containers, sessions),
+        pill_evidence(workspace, containers, sessions),
         std::process::id(),
         false,
         &workspace_folder_name(workspace),
@@ -283,6 +286,7 @@ mod tests {
         AttachedExec, BoxFut, ContainerConfig, ContainerInfo, ContainerRuntime, ContainerState,
         ExecResult, ImageMetadata,
     };
+    use crate::util::workspace::link_worktree;
     use std::collections::HashMap;
     use std::path::Path;
 
@@ -445,7 +449,7 @@ mod tests {
         assert!(sessions[0].is_err(), "{sessions:?}");
         assert!(matches!(
             session_pill_action(
-                pill_evidence(&containers, &sessions),
+                pill_evidence(Path::new("/myproject"), &containers, &sessions),
                 std::process::id(),
                 false,
                 "myproject",
@@ -485,7 +489,7 @@ mod tests {
             assert!(
                 matches!(
                     session_pill_action(
-                        pill_evidence(&containers, &sessions),
+                        pill_evidence(Path::new("/myproject"), &containers, &sessions),
                         std::process::id(),
                         false,
                         "myproject",
@@ -496,6 +500,17 @@ mod tests {
                 "{containers:?}"
             );
         }
+    }
+
+    /// `dev shell` in a worktree may be in the main checkout's container.
+    #[test]
+    fn a_worktree_with_no_container_is_no_evidence_about_its_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("app/.git/worktrees/fix");
+        let worktree = dir.path().join("fix");
+        link_worktree(&git_dir, &worktree, git_dir.to_str().unwrap());
+
+        assert!(pill_evidence(&worktree, &[], &[]).is_none());
     }
 
     #[tokio::test]

@@ -73,6 +73,32 @@ pub fn find_config_source_in(
     Err(DevError::NoConfig(workspace.display().to_string()))
 }
 
+/// The main checkout a linked git worktree belongs to, or `None` when
+/// `workspace` is not the root of one.
+///
+/// Only a linked worktree's git dir has a `commondir` file, which is what tells
+/// it from a submodule. A bare repository has no checkout to return.
+pub(crate) fn main_checkout(workspace: &Path) -> Option<PathBuf> {
+    let pointer = std::fs::read_to_string(workspace.join(".git")).ok()?;
+    let git_dir = workspace.join(pointer.strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common = git_dir.join(common.trim()).canonicalize().ok()?;
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
+/// The files `git worktree add` leaves, which [`main_checkout`] reads.
+/// `git_dir` is the repository's `worktrees/<name>` folder.
+#[cfg(test)]
+pub(crate) fn link_worktree(git_dir: &Path, worktree: &Path, pointer: &str) {
+    std::fs::create_dir_all(git_dir).unwrap();
+    std::fs::create_dir_all(worktree).unwrap();
+    std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(worktree.join(".git"), format!("gitdir: {pointer}\n")).unwrap();
+}
+
 /// Get just the directory name of the workspace path.
 pub fn workspace_folder_name(workspace: &Path) -> String {
     workspace
@@ -95,6 +121,43 @@ mod tests {
             "my-project"
         );
         assert_eq!(workspace_folder_name(Path::new("/tmp")), "tmp");
+    }
+
+    fn worktree_in(root: &Path, common_dir: &str, pointer: &str) -> PathBuf {
+        let worktree = root.join("trees/fix");
+        let git_dir = root.join(common_dir).join("worktrees/fix");
+        link_worktree(&git_dir, &worktree, pointer);
+        worktree
+    }
+
+    #[test]
+    fn a_linked_worktree_names_its_main_checkout() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let absolute = root.join("app/.git/worktrees/fix");
+        for pointer in [absolute.to_str().unwrap(), "../../app/.git/worktrees/fix"] {
+            let worktree = worktree_in(&root, "app/.git", pointer);
+            assert_eq!(main_checkout(&worktree), Some(root.join("app")));
+        }
+    }
+
+    #[test]
+    fn a_worktree_of_a_bare_repository_has_no_main_checkout() {
+        let dir = TempDir::new().unwrap();
+        let worktree = worktree_in(dir.path(), "app.git", "../../app.git/worktrees/fix");
+        assert_eq!(main_checkout(&worktree), None);
+    }
+
+    #[test]
+    fn a_submodule_or_an_ordinary_checkout_has_no_main_checkout() {
+        let dir = TempDir::new().unwrap();
+        let submodule = dir.path().join("sub");
+        fs::create_dir_all(dir.path().join(".git/modules/sub")).unwrap();
+        fs::create_dir_all(&submodule).unwrap();
+        fs::write(submodule.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+
+        assert_eq!(main_checkout(&submodule), None);
+        assert_eq!(main_checkout(dir.path()), None);
     }
 
     #[test]

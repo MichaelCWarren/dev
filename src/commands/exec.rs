@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::commands::provider_registry_in;
-use crate::commands::shell::resolve_workdir;
+use crate::commands::session_workspace::SessionWorkspace;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::up_store::read_up_store;
@@ -58,7 +58,8 @@ pub async fn run(
     let result = async {
         let runtime = detect_runtime(runtime_override).await?;
         let dev_home = DevHome::current();
-        let registry = provider_registry_in(&dev_home, workspace, &mut std::io::stderr());
+        let workspace = SessionWorkspace::find(runtime.as_ref(), workspace).await?;
+        let registry = provider_registry_in(&dev_home, &workspace.owner, &mut std::io::stderr());
         run_with_runtime(
             workspace,
             runtime.as_ref(),
@@ -97,7 +98,7 @@ fn exit_status(result: anyhow::Result<i32>) -> i32 {
 }
 
 pub(crate) async fn run_with_runtime(
-    workspace: &Path,
+    workspace: impl Into<SessionWorkspace>,
     runtime: &dyn crate::runtime::ContainerRuntime,
     options: ExecOptions<'_>,
     cmd: &[String],
@@ -106,7 +107,8 @@ pub(crate) async fn run_with_runtime(
     caller: CallerIo,
 ) -> anyhow::Result<i32> {
     check_tty_request(&options, caller.stdin_is_terminal)?;
-    let container = find_running_container(runtime, workspace)
+    let workspace = workspace.into();
+    let container = find_running_container(runtime, &workspace.owner)
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!("No running container found for this workspace. Run `dev up` first.")
@@ -116,7 +118,7 @@ pub(crate) async fn run_with_runtime(
         runtime,
         &container,
         options.user,
-        workspace,
+        &workspace,
         registry,
         dev_home,
     )
@@ -155,14 +157,16 @@ async fn prepare_session(
     runtime: &dyn ContainerRuntime,
     container: &ContainerInfo,
     explicit_user: Option<&str>,
-    workspace: &Path,
+    workspace: &SessionWorkspace,
     registry: &ProviderRegistry,
     dev_home: &DevHome,
 ) -> anyhow::Result<SessionSetup> {
     let (config_path, config) =
-        load_workspace_config_or_warn(dev_home, workspace, runtime.runtime_name()).unzip();
+        load_workspace_config_or_warn(dev_home, &workspace.owner, runtime.runtime_name()).unzip();
     let user = resolve_user(runtime, &container.image, explicit_user, config.as_ref()).await?;
-    let workdir = resolve_workdir(config.as_ref(), workspace, user.as_deref())?;
+    let workdir = workspace
+        .workdir(runtime, &container.id, config.as_ref(), user.as_deref())
+        .await?;
 
     // Before the sweep, so a bad reference leaves the container exactly as it
     // was found, and after the container lookup, so a workspace with nothing
@@ -172,7 +176,7 @@ async fn prepare_session(
         &container.id,
         config_path.as_deref(),
         config.as_ref(),
-        workspace,
+        &workspace.owner,
         registry,
         dev_home,
     )
@@ -744,6 +748,7 @@ mod tests {
         CallerIo, ExecIo, ExecOptions, ExecTarget, LEFT_RUNNING_NOTE, Outcome, ScriptedSignals,
         ShellProbe, attend_command, bounded_by_twice_the_budget, exit_status, run_with_runtime,
     };
+    use crate::commands::session_workspace::SessionWorkspace;
     use crate::devcontainer::VariableContext;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
     use crate::devcontainer::secrets::up_store::{FakeUpStore, up_store_key};
@@ -757,6 +762,7 @@ mod tests {
         ExecResult, ImageMetadata, PipedStdio, UnrecordedRun,
     };
     use crate::util::paths::DevHome;
+    use crate::util::workspace::link_worktree;
     use crate::util::workspace_labels;
     use std::collections::HashMap;
     use std::ffi::OsStr;
@@ -819,6 +825,8 @@ mod tests {
         /// Confirms the stop of a run that ends in an error.
         stops_itself_on_failure: bool,
         stops_requested: Arc<Mutex<Vec<i32>>>,
+        /// The exit status of a `test` on a path in the container.
+        probe_status: fn(&str) -> i32,
     }
 
     /// How a held run answers a stop request.
@@ -875,7 +883,13 @@ mod tests {
                 stopping: Stopping::DropsTheRun,
                 stops_itself_on_failure: false,
                 stops_requested: Arc::new(Mutex::new(Vec::new())),
+                probe_status: |_| 0,
             }
+        }
+
+        fn answering_probes(mut self, status: fn(&str) -> i32) -> Self {
+            self.probe_status = status;
+            self
         }
 
         fn tried_a_release(&self) -> bool {
@@ -1074,6 +1088,15 @@ mod tests {
             runtime
         }
 
+        fn also_running_for(mut self, workspace: &Path, config_path: &Path) -> Self {
+            let mut container = Self::running_for(workspace, config_path)
+                .containers
+                .remove(0);
+            container.id = "worktree-container-id".to_string();
+            self.containers.push(container);
+            self
+        }
+
         fn printing(mut self, stdout: &[u8], stderr: &[u8], exit: i32) -> Self {
             self.printing = (stdout.to_vec(), stderr.to_vec(), exit);
             self
@@ -1219,7 +1242,12 @@ mod tests {
             if self.release_never_answers && self.reads_markers_after_the_run(cmd) {
                 return Box::pin(std::future::pending());
             }
-            let reply = self.bookkeeping_reply(cmd);
+            let mut reply = self.bookkeeping_reply(cmd);
+            if let ([test, _, path], Ok(result)) = (cmd, &mut reply)
+                && test == "test"
+            {
+                result.exit_code = (self.probe_status)(path);
+            }
             Box::pin(async move { reply })
         }
 
@@ -1508,6 +1536,186 @@ mod tests {
         let execs = runtime.piped_commands();
         assert_eq!(execs.len(), 1);
         assert_eq!(execs[0].2.as_deref(), Some("/srv/app/packages/api"));
+    }
+
+    /// A main checkout configured by [`workspace_with_config`], and a git
+    /// worktree of it at `worktree` with a config of its own.
+    fn worktree_of(main: &Path, worktree: &Path) -> std::path::PathBuf {
+        let git_dir = main.join(".git/worktrees/fix");
+        link_worktree(&git_dir, worktree, git_dir.to_str().unwrap());
+        std::fs::create_dir_all(worktree.join(".devcontainer")).unwrap();
+        let config_path = worktree.join(".devcontainer/devcontainer.json");
+        std::fs::write(
+            &config_path,
+            r#"{"image": "ubuntu:24.04", "workspaceFolder": "/own"}"#,
+        )
+        .unwrap();
+        config_path
+    }
+
+    /// Runs a command the way [`super::run`] does from `workspace`, and returns
+    /// the directory it ran in.
+    async fn workdir_from(
+        workspace: &Path,
+        runtime: &ExecFakeRuntime,
+    ) -> anyhow::Result<Option<String>> {
+        let found = SessionWorkspace::find(runtime, workspace).await?;
+        let registry = silent_registry(&found.owner);
+        let dev_home = DevHome::at(workspace.join("dev-home"));
+        let cmd = words(&["cargo", "test"]);
+        run_with_runtime(
+            found,
+            runtime,
+            PLAIN,
+            &cmd,
+            &registry,
+            &dev_home,
+            silent_stdio(),
+        )
+        .await?;
+        Ok(runtime.piped_commands()[0].2.clone())
+    }
+
+    #[tokio::test]
+    async fn a_worktree_inside_the_main_checkout_runs_under_its_mount() {
+        let (main, config_path) = workspace_with_config();
+        let root = main.path().canonicalize().unwrap();
+        let worktree = root.join(".worktrees/fix");
+        worktree_of(&root, &worktree);
+        let runtime = ExecFakeRuntime::running_for(&root, &config_path);
+
+        let workdir = workdir_from(&worktree, &runtime).await.unwrap();
+
+        assert_eq!(workdir.as_deref(), Some("/srv/app/.worktrees/fix"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_mounted_at_its_host_path_runs_there() {
+        let (main, config_path) = workspace_with_config();
+        let root = main.path().canonicalize().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        worktree_of(&root, elsewhere.path());
+        let runtime = ExecFakeRuntime::running_for(&root, &config_path);
+
+        let workdir = workdir_from(elsewhere.path(), &runtime).await.unwrap();
+
+        assert_eq!(workdir.as_deref(), elsewhere.path().to_str());
+    }
+
+    /// A compose file can mount the checkout above `workspaceFolder`.
+    #[tokio::test]
+    async fn a_compose_worktree_is_found_above_the_workspace_folder() {
+        let (main, config_path) = workspace_with_config();
+        std::fs::write(
+            &config_path,
+            r#"{
+                "dockerComposeFile": "compose.yml",
+                "service": "app",
+                "workspaceMount": "source=/x,target=/ignored,type=bind",
+                "workspaceFolder": "/srv/app/packages/api"
+            }"#,
+        )
+        .unwrap();
+        let root = main.path().canonicalize().unwrap();
+        let worktree = root.join(".worktrees/fix");
+        worktree_of(&root, &worktree);
+        let runtime = ExecFakeRuntime::running_for(&root, &config_path)
+            .answering_probes(|path| i32::from(path != "/srv/app/.worktrees/fix/.git"));
+
+        let workdir = workdir_from(&worktree, &runtime).await.unwrap();
+
+        assert_eq!(workdir.as_deref(), Some("/srv/app/.worktrees/fix"));
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_could_not_run_is_not_called_a_missing_mount() {
+        let (main, config_path) = workspace_with_config();
+        let elsewhere = TempDir::new().unwrap();
+        worktree_of(main.path(), elsewhere.path());
+        let runtime =
+            ExecFakeRuntime::running_for(main.path(), &config_path).answering_probes(|_| 127);
+
+        let err = workdir_from(elsewhere.path(), &runtime).await.unwrap_err();
+
+        assert!(err.to_string().contains("`test` exited 127"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_the_main_container_cannot_see_is_an_error() {
+        let (main, config_path) = workspace_with_secrets(TWO_SECRETS);
+        let elsewhere = TempDir::new().unwrap();
+        worktree_of(main.path(), elsewhere.path());
+        let runtime =
+            ExecFakeRuntime::running_for(main.path(), &config_path).answering_probes(|_| 1);
+        let provider = FakeProvider::recording();
+
+        let found = SessionWorkspace::find(&runtime, elsewhere.path())
+            .await
+            .unwrap();
+        let err = run_with_runtime(
+            found,
+            &runtime,
+            PLAIN,
+            &words(&["cargo", "test"]),
+            &registry_with(main.path(), provider.clone()),
+            &DevHome::at(elsewhere.path().join("dev-home")),
+            silent_stdio(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("is not mounted in it"), "{err}");
+        assert!(err.to_string().contains("dev up"), "{err}");
+        assert!(err.to_string().contains("Add a mount"), "{err}");
+        assert!(runtime.piped_commands().is_empty());
+        assert_eq!(provider.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_with_no_container_anywhere_names_the_main_checkout() {
+        let (main, config_path) = workspace_with_config();
+        let root = main.path().canonicalize().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        worktree_of(&root, elsewhere.path());
+        let runtime = ExecFakeRuntime::without_a_container(&root, &config_path);
+
+        let err = workdir_from(elsewhere.path(), &runtime).await.unwrap_err();
+
+        assert!(err.to_string().contains(root.to_str().unwrap()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_worktrees_own_container_wins_over_the_main_checkouts() {
+        let (main, main_config) = workspace_with_config();
+        let root = main.path().canonicalize().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let own_config = worktree_of(&root, elsewhere.path());
+        let runtime = ExecFakeRuntime::running_for(&root, &main_config)
+            .also_running_for(elsewhere.path(), &own_config);
+
+        let workdir = workdir_from(elsewhere.path(), &runtime).await.unwrap();
+
+        assert_eq!(workdir.as_deref(), Some("/own"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_session_reads_the_up_store_under_the_main_checkouts_key() {
+        let (main, config_path) = workspace_with_secrets(&secrets_json(&[("TOKEN", "up")]));
+        let root = main.path().canonicalize().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        worktree_of(&root, elsewhere.path());
+        let runtime =
+            ExecFakeRuntime::running_for(&root, &config_path).storing(&[("TOKEN", "from-store")]);
+
+        workdir_from(elsewhere.path(), &runtime).await.unwrap();
+
+        let reads = runtime.store_reads();
+        let expected = crate::util::naming::workspace_hash(&root);
+        assert_eq!(up_store_key(&reads[0].0), Some(expected));
+        assert_eq!(
+            runtime.piped_commands()[0].3,
+            vec![pair("TOKEN", "from-store")]
+        );
     }
 
     /// Every `dev exec` collects this container's abandoned sessions, so a

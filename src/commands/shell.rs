@@ -4,10 +4,10 @@ use crate::cmux::agent;
 use crate::cmux::{Cmux, SESSION_PILL_STYLE, SHELL_KEY, StatusGuard};
 use crate::commands::exec::{ExitSignals, SignalSource, session_secrets};
 use crate::commands::provider_registry_in;
+use crate::commands::session_workspace::SessionWorkspace;
 use crate::devcontainer::compose::load_workspace_config_or_warn;
 use crate::devcontainer::config::DevcontainerConfig;
 use crate::devcontainer::secrets::{ProviderRegistry, SecretValue};
-use crate::devcontainer::variables::default_container_workspace_folder;
 use crate::error::DevError;
 use crate::runtime::{
     ContainerInfo, ContainerRuntime, detect_runtime, find_running_container, resolve_remote_user,
@@ -23,7 +23,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let runtime = detect_runtime(runtime_override).await?;
     let dev_home = DevHome::current();
-    let registry = provider_registry_in(&dev_home, workspace, &mut std::io::stderr());
+    let workspace = SessionWorkspace::find(runtime.as_ref(), workspace).await?;
+    let registry = provider_registry_in(&dev_home, &workspace.owner, &mut std::io::stderr());
     let cmux = Cmux::detect(true);
     let exit_code = run_with_runtime(
         workspace,
@@ -43,13 +44,15 @@ pub async fn run(
 }
 
 pub(crate) async fn run_with_runtime(
-    workspace: &Path,
+    workspace: impl Into<SessionWorkspace>,
     runtime: &dyn ContainerRuntime,
     shell: Option<&str>,
     registry: &ProviderRegistry,
     cmux: &Cmux,
     dev_home: &DevHome,
 ) -> anyhow::Result<i32> {
+    let session_workspace = workspace.into();
+    let workspace = session_workspace.owner.as_path();
     let container = running_container(runtime, workspace).await?;
 
     // Resolve remoteUser and workspaceFolder from config or image metadata
@@ -64,7 +67,9 @@ pub(crate) async fn run_with_runtime(
 
     let shell_cmd = resolve_shell(runtime, &container.id, user.as_deref(), shell).await?;
 
-    let workdir = resolve_workdir(config, workspace, user.as_deref())?;
+    let workdir = session_workspace
+        .workdir(runtime, &container.id, config, user.as_deref())
+        .await?;
 
     // `exec` values are fetched each session, `up` values come from what `dev up`
     // stored, and `create` values are already in the container env.
@@ -135,19 +140,6 @@ async fn start_agent_relay(
     agent::prepare_container(runtime, &container.id, user, &agents)
         .await
         .then_some(relay)
-}
-
-/// Where the shell starts: `workspaceFolder` resolved the same way `dev up`
-/// resolves it, so a session lands where the lifecycle hooks ran.
-pub(crate) fn resolve_workdir(
-    config: Option<&DevcontainerConfig>,
-    workspace: &Path,
-    user: Option<&str>,
-) -> anyhow::Result<String> {
-    match config {
-        Some(config) => Ok(config.workspace_folder_path(workspace, user)?),
-        None => Ok(default_container_workspace_folder(workspace)),
-    }
 }
 
 /// The pieces of a `dev shell` session that stay the same between painting
@@ -419,6 +411,7 @@ mod tests {
     };
     use crate::cmux::Cmux;
     use crate::commands::exec::{ScriptedSignals, bounded_by_twice_the_budget};
+    use crate::commands::session_workspace::SessionWorkspace;
     use crate::devcontainer::secrets::provider::{FakeProvider, PluginPath, ProviderRegistry};
     use crate::devcontainer::secrets::up_store::FakeUpStore;
     use crate::devcontainer::secrets::{SecretValue, expose, secrets_json};
@@ -429,6 +422,7 @@ mod tests {
     };
     use crate::session::RELEASE_BUDGET;
     use crate::util::paths::DevHome;
+    use crate::util::workspace::link_worktree;
     use crate::util::{workspace_folder_name, workspace_labels};
     use std::collections::HashMap;
     use std::ffi::OsStr;
@@ -1111,6 +1105,33 @@ mod tests {
             pill_value("myproject", "docker", 3),
             "3 shells · myproject · docker"
         );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_shell_opens_in_its_folder_of_the_main_container() {
+        let (main, config_path) = workspace_with(None);
+        let root = main.path().canonicalize().unwrap();
+        let git_dir = root.join(".git/worktrees/fix");
+        let worktree = root.join(".worktrees/fix");
+        link_worktree(&git_dir, &worktree, git_dir.to_str().unwrap());
+        let runtime = ShellFakeRuntime::running_for(&root, &config_path);
+
+        run_with_runtime(
+            SessionWorkspace::find(&runtime, &worktree).await.unwrap(),
+            &runtime,
+            None,
+            &registry_with(&root, FakeProvider::recording()),
+            &Cmux::recording().0,
+            &DevHome::at(root.join("dev-home")),
+        )
+        .await
+        .expect("dev shell should open a session");
+
+        let expected = format!(
+            "/workspaces/{}/.worktrees/fix",
+            workspace_folder_name(&root)
+        );
+        assert_eq!(runtime.sessions()[0].2.as_deref(), Some(expected.as_str()));
     }
 
     /// A config without the `cmux` key must cost nothing beyond what `dev
