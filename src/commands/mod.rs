@@ -12,6 +12,7 @@ pub mod logs;
 pub mod new;
 pub mod open;
 pub mod prune;
+mod session_workspace;
 pub mod shell;
 pub mod ssh;
 pub mod ssh_proxy;
